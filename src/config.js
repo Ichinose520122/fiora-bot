@@ -105,7 +105,7 @@ export const DEFAULT_CONFIG = {
     deepseek: {
       apiKey: '',                     // 留空时回退环境变量 DEEPSEEK_API_KEY
       baseUrl: 'https://api.deepseek.com/responses',
-      model: 'deepseek-v4-flash',     // Responses API 模型名：deepseek-v4-flash / deepseek-v4-pro
+      model: 'deepseek-flash',        // 默认用 Flash 的服务端联网工具
       timeoutMs: 60000
     },
     zhipu: {

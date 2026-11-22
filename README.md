@@ -120,6 +120,8 @@ docker compose up -d
 
 对话模型与搜索服务分别配置。默认使用无需 API Key 的 Bing 网页搜索；搜索服务地址、提供方和密钥在控制台的搜索设置中管理。更换对话模型不会自动切换搜索提供方。
 
+使用 DeepSeek 时，在控制台「设置 → 搜索服务」选择「DeepSeek 原生搜索」，填写官方 DeepSeek API Key 并保存。搜索模型默认使用 `deepseek-flash`，已保存的 `deepseek-v4-flash` 仍可使用。Bot 通过 [DeepSeek 服务端联网工具](https://api-docs.deepseek.com/zh-cn/guides/web_tools/#responses-api) 获得标题、来源链接和摘要。DeepSeek 对模型 Token 按量计费，服务端搜索不另收费。
+
 Bing 默认地址为 `https://www.bing.com/search`。旧配置中的 `cn.bing.com/search` 在部分服务器网络中会重定向到首页；遇到该情况时自动重试全球站点。搜索结果提取标题对应的真实网页地址，供 `web_fetch` 继续读取，避免把 Bing 跳转页作为正文。自定义搜索端点不参与该站点回退。
 
 ## 本地运行与测试

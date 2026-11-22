@@ -5,7 +5,7 @@
 //    （URL 来自本机配置，不经模型/群友控制）。这里维持普通 fetch 的原因：
 //    safe-fetch 会拒绝解析到内网的地址，而"搜索接口部署在自家内网/反代后"是
 //    合法配置。真正的远程输入（模型传进来的 query）已由 sanitizeQuery 清洗。
-import { getConfig } from './config.js';
+import { DEFAULT_CONFIG, getConfig } from './config.js';
 import { safeFetch } from './safe-fetch.js';
 
 /** 查询词清洗：去 CQ 码、控制字符、超长截断。 */
@@ -169,21 +169,20 @@ export async function webSearch(query) {
   return bingSearch(clean);
 }
 
-/**
- * DeepSeek 服务端原生搜索（Responses API，web_search 工具）。
- * 文档：https://api-docs.deepseek.com/zh-cn/guides/responses_api
- * 说明：搜索在 DeepSeek 服务端完成并注入上下文，客户端能拿到的是模型基于
- * 搜索结果生成的最终回答；URL/标题/摘要为黑盒，拿不到结构化来源。适合
- * “只要能搜到并总结”的场景；需要引用列表时请用 Bing / 其他搜索 API。
- */
+/** DeepSeek 服务端搜索：https://api-docs.deepseek.com/zh-cn/guides/web_tools/#responses-api */
 export async function deepSeekSearch(query) {
-  const cfg = getConfig().webSearch?.deepseek ?? {};
+  const searchConfig = getConfig().webSearch ?? {};
+  const cfg = searchConfig.deepseek ?? {};
+  const defaults = DEFAULT_CONFIG.webSearch.deepseek;
   const apiKey = String(cfg.apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
   if (!apiKey) throw new Error('DeepSeek 搜索需要 API Key（设置里填，或环境变量 DEEPSEEK_API_KEY）');
-  const baseUrl = String(cfg.baseUrl || 'https://api.deepseek.com/responses').replace(/\/+$/, '');
-  const model = String(cfg.model || 'deepseek-v4-flash');
+  const endpoint = new URL(String(cfg.baseUrl || defaults.baseUrl).trim().replace(/\/+$/, ''));
+  const model = String(cfg.model || defaults.model).trim() || defaults.model;
+  const officialEndpoint = endpoint.origin === 'https://api.deepseek.com';
+  // Pro and existing third-party gateways use the Responses API's original tool name.
+  const useNativeTool = officialEndpoint && model !== 'deepseek-v4-pro';
 
-  const res = await fetch(baseUrl, {
+  const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -191,8 +190,9 @@ export async function deepSeekSearch(query) {
     },
     body: JSON.stringify({
       model,
-      input: `请联网搜索并回答（用中文，简洁、只给结论和关键信息）：${query}`,
-      tools: [{ type: 'web_search' }],
+      input: `请使用联网搜索工具检索下面的搜索词，并用中文简述可核实的结果。搜索词：${query}`,
+      tools: [{ type: useNativeTool ? 'deepseek_web_search' : 'web_search' }],
+      ...(useNativeTool ? { reasoning: { effort: 'none' }, max_output_tokens: 256 } : {}),
       stream: false
     }),
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 60000))
@@ -202,14 +202,39 @@ export async function deepSeekSearch(query) {
     throw new Error(`DeepSeek 搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
   const data = await res.json().catch(() => { throw new Error('DeepSeek 搜索返回了无法解析的 JSON'); });
-  const outputText = String(data?.output_text ?? '').trim();
-  if (!outputText) {
-    // 兼容不同字段位置
-    const alt = data?.output?.find?.((item) => item?.type === 'message' && item?.content?.length)
-      ?.content?.map((c) => c?.text ?? '').join('') ?? '';
-    if (!alt) throw new Error('DeepSeek 搜索没有返回文本（可能是模型不支持 web_search 工具）');
-    return { query, results: [{ title: 'DeepSeek 搜索', url: '', snippet: alt }] };
+  if (data?.status === 'failed' || data?.error || data?.incomplete_details?.reason === 'content_filter') {
+    throw new Error('DeepSeek 搜索请求未能完成');
   }
+
+  const output = Array.isArray(data?.output) ? data.output : [];
+  const calls = output.filter((item) => item?.type === 'web_search_call' && item.action?.type === 'search');
+  const completed = calls.filter((item) => item.status === 'completed');
+  if (officialEndpoint && !completed.length) {
+    throw new Error(calls.length ? 'DeepSeek 联网搜索工具执行失败' : 'DeepSeek 未执行联网搜索，请重试或检查搜索模型设置');
+  }
+
+  const messages = output.filter((item) => item?.type === 'message').flatMap((item) => item.content || []);
+  const sources = completed.flatMap((item) => item.action.sources || []);
+  const citations = messages.flatMap((part) => part?.annotations || []).filter((part) => part?.type === 'url_citation');
+  const limit = Math.max(1, Math.min(50, Math.trunc(Number(searchConfig.maxResults)) || 6));
+  const results = [];
+  const seenUrls = new Set();
+  for (const source of [...sources, ...citations]) {
+    if (typeof source?.url !== 'string') continue;
+    const url = URL.parse(source.url);
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || seenUrls.has(url.href)) continue;
+    seenUrls.add(url.href);
+    results.push({
+      title: String(source.title ?? '').trim() || url.hostname,
+      url: url.href,
+      snippet: String(source.snippet ?? '').trim().slice(0, 800)
+    });
+    if (results.length >= limit) break;
+  }
+  if (results.length || useNativeTool) return { query, results };
+
+  const outputText = String(data?.output_text ?? '').trim() || messages.map((part) => part?.text ?? '').join('').trim();
+  if (!outputText) throw new Error('DeepSeek 搜索没有返回可用结果');
   return { query, results: [{ title: 'DeepSeek 搜索', url: '', snippet: outputText }] };
 }
 

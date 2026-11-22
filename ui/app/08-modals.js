@@ -1327,7 +1327,7 @@ async function saveConfig({ quiet = false } = {}) {
       deepseek: {
         ...(c.webSearch?.deepseek || {}),
         ...(enteredDsKey && enteredDsKey !== '******' ? { apiKey: enteredDsKey } : {}),
-        model: val('#cfg-ds-searchmodel', c.webSearch?.deepseek?.model || 'deepseek-v4-flash').trim() || 'deepseek-v4-flash'
+        model: val('#cfg-ds-searchmodel', c.webSearch?.deepseek?.model || 'deepseek-flash').trim() || 'deepseek-flash'
       },
       zhipu: {
         ...(c.webSearch?.zhipu || {}),

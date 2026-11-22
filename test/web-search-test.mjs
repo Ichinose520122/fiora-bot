@@ -65,3 +65,70 @@ test('tracking parameters cannot turn a result into a non-web URL', () => {
   const results = parseBingResults(`<li class="b_algo"><h2><a href="${url}">Invalid destination</a></h2></li>`);
   assert(!results.some((result) => result.url.startsWith('javascript:')));
 });
+
+function mockDeepSeek(t, response, settings = {}) {
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.webSearch.provider = 'deepseek';
+  config.webSearch.maxResults = 2;
+  Object.assign(config.webSearch.deepseek, { apiKey: 'test-key' }, settings);
+  setRuntimeConfig(config);
+  t.after(() => setRuntimeConfig(null));
+  return t.mock.method(globalThis, 'fetch', async () => Response.json(response));
+}
+
+test('DeepSeek Flash uses the server tool and returns bounded, deduplicated links', async (t) => {
+  const url = 'https://example.com/news';
+  const citationUrl = 'https://example.com/docs';
+  const fetchMock = mockDeepSeek(t, {
+    status: 'completed',
+    output: [
+      { type: 'web_search_call', status: 'completed', action: { type: 'search', sources: [
+        { url: 'javascript:alert(1)', title: 'Invalid URL' },
+        { url, title: 'News', snippet: 'News summary' },
+        { url, title: 'Duplicate' }
+      ] } },
+      { type: 'message', content: [{ type: 'output_text', text: 'Summary', annotations: [
+        { type: 'url_citation', url, title: 'Duplicate citation' },
+        { type: 'url_citation', url: citationUrl, title: 'Docs' },
+        { type: 'url_citation', url: 'https://example.com/extra', title: 'Over the result limit' }
+      ] }] }
+    ]
+  }, { model: 'deepseek-v4-flash' });
+
+  const query = '今天的新闻';
+  assert.deepEqual(await webSearch(query), { query, results: [
+    { url, title: 'News', snippet: 'News summary' },
+    { url: citationUrl, title: 'Docs', snippet: '' }
+  ] });
+  assert.equal(fetchMock.mock.callCount(), 1);
+  const [endpoint, request] = fetchMock.mock.calls[0].arguments;
+  assert.equal(String(endpoint), 'https://api.deepseek.com/responses');
+  assert.equal(request.method, 'POST');
+  assert.equal(request.headers.authorization, 'Bearer test-key');
+  const body = JSON.parse(request.body);
+  assert.equal(body.model, 'deepseek-v4-flash');
+  assert.deepEqual(body.tools, [{ type: 'deepseek_web_search' }]);
+  assert.deepEqual(body.reasoning, { effort: 'none' });
+  assert(body.input.includes(query));
+});
+
+test('DeepSeek Flash does not mistake an unsourced model answer for a search', async (t) => {
+  mockDeepSeek(t, { output_text: 'A model answer with no search call' });
+  await assert.rejects(webSearch('查询'), /未执行联网搜索/);
+});
+
+test('DeepSeek Flash returns an empty list when the completed search has no sources', async (t) => {
+  mockDeepSeek(t, {
+    output: [{ type: 'web_search_call', status: 'completed', action: { type: 'search', sources: [] } }]
+  });
+  assert.deepEqual(await webSearch('查询'), { query: '查询', results: [] });
+});
+
+test('custom DeepSeek gateways retain the original Responses tool and summary', async (t) => {
+  const fetchMock = mockDeepSeek(t, { output_text: 'Gateway summary' }, { baseUrl: 'https://gateway.example/responses' });
+  assert.deepEqual((await webSearch('查询')).results, [
+    { title: 'DeepSeek 搜索', url: '', snippet: 'Gateway summary' }
+  ]);
+  const [, request] = fetchMock.mock.calls[0].arguments;
+  assert.deepEqual(JSON.parse(request.body).tools, [{ type: 'web_search' }]);
+});
