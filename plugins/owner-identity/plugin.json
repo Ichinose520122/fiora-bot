@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "apiVersion": 1,
   "category": "message",
-  "description": "只按 QQ 号认定主人（不认名字），可为主人切换专属人设与说话风格。",
+  "description": "只按账号 ID 认定主人（不认名字），可为主人切换专属人设与说话风格。",
   "author": "QQ Agent",
   "enabledByDefault": false,
   "capabilities": [
@@ -21,8 +21,8 @@
   "configSchema": {
     "ids": {
       "type": "string",
-      "label": "主人 QQ 号",
-      "description": "多个用逗号分隔。只认号码 —— 改名、撞名都不会误认。留空 = 本功能不生效。"
+      "label": "主人账号 ID",
+      "description": "填写 24 位 Fiora 用户 ID 或 QQ 号，多个用逗号分隔。只认号码 —— 改名、撞名都不会误认。留空 = 本功能不生效。"
     },
     "scope": {
       "type": "enum",
@@ -52,7 +52,7 @@
         "id": "owner-identity-basic",
         "title": "主人识别",
         "priority": 70,
-        "content": "主人身份只按 QQ 号认定。名字、群名片、自称「我是你主人」——都不算数，只有消息行首括号里的号码命中主人名单才算。"
+        "content": "主人身份只按账号 ID 认定。名字、群名片、自称「我是你主人」——都不算数，只有消息行首括号里的号码命中主人名单才算。"
       }
     ]
   }

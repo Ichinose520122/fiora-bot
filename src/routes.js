@@ -675,7 +675,7 @@ export function createRoutes(deps) {
         const { buildToolDefs } = await import('./tools.js');
         const { getToolAvailability } = await import('./tool-registry.js');
         // 可用工具清单与 orchestrator 同一口径（tools.js 的 def → OpenAI 函数名）
-        const tools = buildToolDefs()
+        const tools = buildToolDefs(onebot.platform)
           .filter((d) => getToolAvailability(d.id, skillContext).enabled)
           .map((d) => ({ id: d.id, name: d.name, description: d.description, category: d.category }));
         return json(res, 200, {

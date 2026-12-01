@@ -134,6 +134,7 @@ export class SendQueue {
    * 返回 { sent: [{text, messageId}], failed: [{text, error}] }；全部失败时抛错。
    */
   async sendTextBatch(chatKey, messages, options = {}) {
+    this.onebot.assertSendOptions?.(options);
     const [kind, id] = String(chatKey).split(':');
     if (kind !== 'group' && kind !== 'private') throw new Error(`非法会话 key：${chatKey}`);
     const list = Array.isArray(messages) ? messages : [messages];
@@ -209,6 +210,7 @@ export class SendQueue {
 
   /** 发送一个收藏表情（独立气泡）。 */
   sendSticker(chatKey, sticker, options = {}) {
+    this.onebot.assertSendOptions?.(options);
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     return chain(async () => {
@@ -289,6 +291,7 @@ export class SendQueue {
    * @param {object} options { note, replyToMessageId, atUserId }
    */
   sendImage(chatKey, img, options = {}) {
+    this.onebot.assertSendOptions?.(options);
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     const url = String(img?.url ?? '').trim();
@@ -357,6 +360,7 @@ export class SendQueue {
    * @param {object} options { label, dedupeKey, replyToMessageId, atUserId }
    */
   sendMedia(chatKey, segments, options = {}) {
+    this.onebot.assertSendOptions?.(options);
     const [kind, id] = String(chatKey).split(':');
     if (kind !== 'group' && kind !== 'private') return Promise.reject(new Error(`非法会话 key：${chatKey}`));
     const segs = (Array.isArray(segments) ? segments : []).filter((s) => s && s.type);

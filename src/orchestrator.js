@@ -34,7 +34,7 @@ export class Orchestrator {
     // 兜底必须是**明确的 no-op** —— 早先用 createEventBus() 兜底，
     // 但那个总线上永远没人订阅，事件会被静默吞掉，排查时看不到任何线索。
     this.emit = typeof emit === 'function' ? emit : () => {};
-    this.toolDefs = buildToolDefs();
+    this.toolDefs = buildToolDefs(this.onebot?.platform);
 
     this.chatNameCache = new Map();    // groupId -> name
     this.wakeTimers = new Map();       // chatKey -> timer
@@ -82,7 +82,7 @@ export class Orchestrator {
    * 热重载之后也要再调一次。
    */
   refreshToolDefs() {
-    this.toolDefs = buildToolDefs();
+    this.toolDefs = buildToolDefs(this.onebot?.platform);
     return this.toolDefs.length;
   }
 

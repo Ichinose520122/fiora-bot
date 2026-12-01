@@ -137,12 +137,23 @@ function imageParts(text, dataUrls) {
  *
  * 重构后：工具定义注册到 tool-registry，这里从 registry 读取并过滤。
  */
-export function buildToolDefs() {
+export function buildToolDefs(platform) {
   // 确保所有工具已注册（幂等）
   registerAllTools();
   // 加载插件工具（如果还没加载）
   loadPluginTools();
-  return listTools();
+  const tools = listTools();
+  if (platform !== 'fiora') return tools;
+  return tools.filter((tool) => tool.id !== 'send_poke').map((tool) => {
+    if (!['send_message', 'send_sticker', 'send_image'].includes(tool.id)) return tool;
+    const properties = { ...tool.parameters.properties };
+    delete properties.replyToMessageId;
+    delete properties.atUserId;
+    const description = tool.id === 'send_message'
+      ? '发送普通文字到当前会话。messages 传字符串发一条，传字符串数组分多条发送。'
+      : tool.description;
+    return { ...tool, description, parameters: { ...tool.parameters, properties } };
+  });
 }
 
 /** 加载插件工具（幂等） */

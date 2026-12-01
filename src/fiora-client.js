@@ -490,45 +490,40 @@ export class FioraClient {
    * 发送消息段（OneBot 适配层）
    */
   async sendSegments(kind, id, segments) {
-    if (!Array.isArray(segments) || !segments.length) return { message_id: '' };
-
-    const hasImage = segments.some((s) => s?.type === 'image' || s?.type === 'sticker');
-    if (!hasImage) {
-      const text = this.#extractText(segments);
-      if (!text) return { message_id: '' };
-      return kind === 'private' ? this.sendPrivateMsg(id, text) : this.sendGroupMsg(id, text);
-    }
-
-    let lastResult = { message_id: '' };
-    let currentText = '';
-
+    if (!Array.isArray(segments) || !segments.length) throw new Error('Fiora 消息段为空');
+    // 先检查整条消息，避免前面的文字已发送才发现后面有不支持的动作。
     for (const seg of segments) {
-      if (seg.type === 'text') {
-        currentText += seg.data?.text ?? '';
-      } else if (seg.type === 'at') {
-        currentText += `@${seg.data?.qq ?? ''} `;
-      } else if (seg.type === 'image' || seg.type === 'sticker') {
-        if (currentText.trim()) {
-          lastResult = await (kind === 'private' ? this.sendPrivateMsg(id, currentText.trim()) : this.sendGroupMsg(id, currentText.trim()));
-          currentText = '';
-        }
-        const fileRef = seg.data?.file || seg.data?.url;
-        if (fileRef) {
-          lastResult = await this.sendImage(kind, id, fileRef);
-        }
+      if (typeof seg === 'string' || seg?.type === 'text') continue;
+      if (seg?.type !== 'image' && seg?.type !== 'sticker') {
+        throw new Error(`Fiora 不支持消息段：${seg?.type ?? '未知'}`);
       }
+      if (!seg.data?.file && !seg.data?.url) throw new Error('Fiora 图片缺少文件或地址');
     }
-    if (currentText.trim()) {
-      lastResult = await (kind === 'private' ? this.sendPrivateMsg(id, currentText.trim()) : this.sendGroupMsg(id, currentText.trim()));
+    let lastResult;
+    let currentText = '';
+    for (const seg of segments) {
+      if (typeof seg === 'string' || seg.type === 'text') {
+        currentText += typeof seg === 'string' ? seg : (seg.data?.text ?? '');
+        continue;
+      }
+      if (currentText.trim()) await this.sendText(kind, id, currentText.trim());
+      currentText = '';
+      lastResult = await this.sendImage(kind, id, seg.data.file || seg.data.url);
     }
+    if (currentText.trim()) lastResult = await this.sendText(kind, id, currentText.trim());
+    if (!lastResult) throw new Error('Fiora 消息内容为空');
     return lastResult;
   }
 
-  /**
-   * 发送纯文本消息（OneBot 适配层）
-   */
-  async sendText(kind, id, text, { replyToMessageId = null, atUserId = null } = {}) {
-    let content = String(text ?? '');
+  assertSendOptions({ replyToMessageId, atUserId } = {}) {
+    if (replyToMessageId != null || atUserId != null) {
+      throw new Error('Fiora 暂不支持引用或定向 @，请改发普通消息');
+    }
+  }
+
+  async sendText(kind, id, text, options = {}) {
+    this.assertSendOptions(options);
+    const content = String(text ?? '');
     if (kind === 'private') {
       return this.sendPrivateMsg(id, content);
     }
@@ -545,7 +540,8 @@ export class FioraClient {
   /**
    * 发送图片（OneBot 适配层，自动上传到 Fiora 并作为图片气泡呈现）
    */
-  async sendImage(kind, id, fileRef, { replyToMessageId = null, atUserId = null } = {}) {
+  async sendImage(kind, id, fileRef, options = {}) {
+    this.assertSendOptions(options);
     try {
       const rawRef = typeof fileRef === 'object' && fileRef?.file ? fileRef.file : fileRef;
       const conversationId = kind === 'private'
@@ -562,10 +558,8 @@ export class FioraClient {
   /**
    * 戳一戳（OneBot 适配层）
    */
-  async sendPoke(kind, id, targetUserId) {
-    const content = '[拍了拍]';
-    if (kind === 'private') return this.sendPrivateMsg(id, content);
-    return this.sendGroupMsg(id, content);
+  async sendPoke() {
+    throw new Error('Fiora 不支持拍一拍');
   }
 
   /**
@@ -620,12 +614,10 @@ export class FioraClient {
       return this.sendSegments('group', groupId, message);
     }
     if (message && typeof message === 'object') {
-      if (message.type === 'image' || message.type === 'sticker') {
-        return this.sendImage('group', groupId, message.data?.file || message.data?.url);
-      }
+      return this.sendSegments('group', groupId, [message]);
     }
     const text = typeof message === 'string' ? message : this.#extractText(message);
-    if (!text) return { message_id: '' };
+    if (!text.trim()) throw new Error('Fiora 消息内容为空');
 
     const cqMatch = text.match(/^\[CQ:image,file=([^,\]]+).*?\]$/i);
     if (cqMatch) {
@@ -643,12 +635,10 @@ export class FioraClient {
       return this.sendSegments('private', userId, message);
     }
     if (message && typeof message === 'object') {
-      if (message.type === 'image' || message.type === 'sticker') {
-        return this.sendImage('private', userId, message.data?.file || message.data?.url);
-      }
+      return this.sendSegments('private', userId, [message]);
     }
     const text = typeof message === 'string' ? message : this.#extractText(message);
-    if (!text) return { message_id: '' };
+    if (!text.trim()) throw new Error('Fiora 消息内容为空');
 
     const cqMatch = text.match(/^\[CQ:image,file=([^,\]]+).*?\]$/i);
     if (cqMatch) {
@@ -699,7 +689,9 @@ export class FioraClient {
       }, 15000);
 
       this.#pendingRequests.set(requestId, {
-        resolve: (data) => resolve({ message_id: data.id }),
+        resolve: (data) => data.id
+          ? resolve({ message_id: data.id })
+          : reject(new Error('Fiora 发送回执缺少消息 ID')),
         reject,
         timeout,
       });
@@ -729,6 +721,7 @@ export class FioraClient {
       throw new Error(body.error || `HTTP ${res.status}`);
     }
     const data = await res.json();
+    if (!data?.id) throw new Error('Fiora 发送回执缺少消息 ID');
     return { message_id: data.id };
   }
 
@@ -788,7 +781,7 @@ export class FioraClient {
       const fullUrl = this.#toFullUrl(params.file);
       return { file: fullUrl, url: fullUrl };
     }
-    return {};
+    throw new Error(`Fiora 不支持 OneBot 动作：${action}`);
   }
 
   async getGroupMemberInfo(groupId, userId) {
