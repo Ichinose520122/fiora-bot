@@ -977,10 +977,10 @@ export function createApp({ log = console.log } = {}) {
   // 幂等函数，启动流程和手动重扫共用，行为完全一致。
   async function reloadSkills({ reason = 'manual' } = {}) {
     const result = await loadPlugins({ log });
-    for (const st of skillManager.list()) {
-      if (st.enabled && st.loaded) {
-        try { skillManager.activate(st.id); } catch (error) { log(`[skill] 激活 ${st.id} 失败：${error?.message ?? error}`); }
-      }
+    const reloadedIds = new Set(result.loaded.map(({ id }) => id));
+    for (const { id, enabled } of skillManager.list()) {
+      if (!enabled || !reloadedIds.has(id)) continue;
+      try { skillManager.activate(id); } catch (error) { log(`[skill] 激活 ${id} 失败：${error?.message ?? error}`); }
     }
     try { orchestrator.refreshToolDefs(); } catch { /* 刷新失败不影响主流程 */ }
 
@@ -988,9 +988,10 @@ export function createApp({ log = console.log } = {}) {
     // 这里关掉旧的重新建。热重载关闭时保持关闭（尊重用户配置）。
     const hotReloadOn = process.env.QQ_AGENT_DEV === '1'
       || getConfig().extensions?.hotReload !== false;
-    try { pluginWatcher?.close?.(); } catch { /* ignore */ }
-    pluginWatcher = null;
-    if (hotReloadOn) pluginWatcher = watchPlugins({ log, onReload: () => reloadSkills({ reason: 'watch' }) });
+    if (!hotReloadOn || reason !== 'watch') {
+      try { pluginWatcher?.close?.(); } catch { /* ignore */ }
+      pluginWatcher = hotReloadOn ? watchPlugins({ log, reload: () => reloadSkills({ reason: 'watch' }) }) : null;
+    }
 
     if (reason !== 'boot') {
       log(`[skill] 重扫完成（${reason}）：${result.loaded.length} 成功，${result.failed.length} 失败`
@@ -1324,564 +1325,542 @@ function saveUsageDaily(days) {
 
 /* ── 按天预聚合文件（data/usage-days/YYYY-MM-DD.json）────────────────
    设计：已完结日固化成小文件；点用量页 = 读日文件之和 + 只实时算今天。
-   不再每次全量扫 sessions/。日文件缺失时才按需回算该日并落盘。 */
-const USAGE_DAYS_DIR = path.join(DATA_DIR, 'usage-days');
-const USAGE_DAY_VERSION = 1;
-
-/** 一天是否完全没量（调用/成本/token/搜索都为 0）——空日不进柱图与按天表。 */
-function isEmptyDayAgg(agg) {
-  const t = agg?.totals || {};
-  return !(Number(t.runs) || 0)
-    && !(Number(t.cost) || 0)
-    && !(Number(t.promptTokens) || 0)
-    && !(Number(agg?.searchCount) || 0);
-}
-
-function usageDayFile(dayKey) {
-  return path.join(USAGE_DAYS_DIR, `${dayKey}.json`);
-}
-
-function loadUsageDayFile(dayKey) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(usageDayFile(dayKey), 'utf8'));
-    if (parsed?.version === USAGE_DAY_VERSION && parsed.day === dayKey && parsed.aggregates) {
-      return parsed.aggregates;
-    }
-  } catch { /* 缺失/损坏 → 回算 */ }
-  // 一次性迁移：旧的单文件快照 usage-daily.json
-  try {
-    const snap = loadUsageDaily()[dayKey];
-    if (snap?.aggregates) {
-      saveUsageDayFile(dayKey, snap.aggregates);
-      return snap.aggregates;
-    }
-  } catch { /* ignore */ }
-  return null;
-}
-
-function saveUsageDayFile(dayKey, aggregates) {
-  // 空日不落盘：曾因 completedDayKeys(0) 从 1970 枚举，给每一天都写了空壳文件
-  // （两万多个 463 字节 JSON），把 usage-days 目录和统计全部打乱。
-  if (isEmptyDayAgg(aggregates)) return;
-  try {
-    fs.mkdirSync(USAGE_DAYS_DIR, { recursive: true });
-    const tmp = `${usageDayFile(dayKey)}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({
-      version: USAGE_DAY_VERSION, day: dayKey, savedAt: Date.now(), aggregates
-    }, null, 1), 'utf8');
-    fs.renameSync(tmp, usageDayFile(dayKey));
-  } catch { /* 写失败只是下次再算，不影响主流程 */ }
-}
-
-/**
- * 只解析「在 fromTs 之后写过」的会话文件。
- * 行的时间戳不可能晚于文件最后一次写入，因此 mtime < fromTs 的文件
- * 不可能包含该窗口内的调用行 —— 直接跳过，不 readFileSync / JSON.parse。
- */
-async function collectArchiveForWindow(dir, files, fromTs) {
-  const map = new Map();
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    let st;
-    try { st = fs.statSync(path.join(dir, f)); } catch { continue; }
-    if (fromTs && st.mtimeMs < fromTs) continue;
-    map.set(f, parseUsageSessionFile(dir, f));
-    if ((i + 1) % USAGE_PARSE_CHUNK === 0) await new Promise((r) => setImmediate(r));
-  }
-  return map;
-}
-
-/**
- * 已完结自然日列表：从窗口起点（或快照里最早的日）到昨天。
- * 今天永远实时算（数据还在长）。
- */
-function completedDayKeys(fromTs) {
-  const out = [];
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  // 昨天的 0 点（今天之前最后一个已完结日）
-  d.setDate(d.getDate() - 1);
-  // ⚠️ all 模式曾经传 0 → 从 1970 年逐日枚举两万多天，
-  // 每天还去 loadUsageDayFile 试读 —— 点「全部」卡死的主因。
-  let startMs = Number(fromTs) || 0;
-  if (!startMs) {
-    const keys = listUsageDayKeys();
-    startMs = keys.length
-      ? (new Date(keys[0] + 'T00:00:00')).getTime()
-      : (Date.now() - 29 * 24 * 60 * 60 * 1000);
-  }
-  const start = new Date(startMs);
-  start.setHours(0, 0, 0, 0);
-  while (d.getTime() >= start.getTime()) {
-    out.push(dayKeyOf(d.getTime()));
-    d.setDate(d.getDate() - 1);
-  }
-  return out;
-}
-
-/** 已落盘的按天文件日期列表（升序）。 */
-function listUsageDayKeys() {
-  try {
-    return fs.readdirSync(USAGE_DAYS_DIR)
-      .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
-      .map((f) => f.slice(0, 10))
-      .sort();
-  } catch { return []; }
-}
-
-/**
- * 从档案层聚合出"某一个自然日"的统计（不使用快照 —— 这是重算路径）。
- * 返回与 buildUsageStats 的 days/chats/models 三段同构的聚合体。
- */
-function aggregateDayFromArchive(archive, dayKey) {
-  const dayStart = new Date(dayKey + 'T00:00:00');
-  if (isNaN(dayStart.getTime())) return null;
-  const dayEnd = dayStart.getTime() + 24 * 60 * 60 * 1000 - 1;
-  const rows = [];
-  let searchCount = 0;
-  const toolCounts = Object.create(null);
-  for (const parsed of archive.values()) {
-    if (!parsed) continue;
-    // started 只用于工具/搜索归日；调用行一律按 r.at 入桶（started 缺失不再连坐丢行）
-    const started = Number(parsed.started) || Number(parsed.mtime) || 0;
-    if (started >= dayStart.getTime() && started <= dayEnd) {
-      searchCount += parsed.searchCount || 0;
-      for (const [name, n] of Object.entries(parsed.toolCounts || {})) {
-        toolCounts[name] = (toolCounts[name] || 0) + n;
-      }
-    }
-    for (const r of (parsed.rows || [])) {
-      if (r.at >= dayStart.getTime() && r.at <= dayEnd) rows.push(r);
-    }
-  }
-  for (const r of rows) {
-    r.vendor = String(r.vendor || '').trim() || UNKNOWN_VENDOR;
-    r.modelKey = modelLabel(r.vendor, r.model);
-  }
-  const totals = costOfRows(rows);
-  const chats = groupBy(rows, 'chatKey', 0);
-  const models = groupBy(rows, 'modelKey', 0).map((m) => {
-    const { vendor, model } = splitModelLabel(m.key);
-    return { ...m, vendor, model };
-  });
-  // 按小时桶（今日 spark / 悬停提示）；搜索按会话 start 落到对应小时
-  const hourSearch = Array(24).fill(0);
-  for (const parsed of archive.values()) {
-    if (!parsed) continue;
-    const started = Number(parsed.started) || Number(parsed.mtime) || 0;
-    if (started >= dayStart.getTime() && started <= dayEnd) {
-      const sc = Number(parsed.searchCount) || 0;
-      if (sc) hourSearch[new Date(started).getHours()] += sc;
-    }
-  }
-  const hours = [];
-  for (let h = 0; h < 24; h++) {
-    const hs = dayStart.getTime() + h * 60 * 60 * 1000;
-    const he = hs + 60 * 60 * 1000 - 1;
-    const ht = costOfRows(rows.filter((r) => r.at >= hs && r.at <= he));
-    hours.push({
-      hour: h, cost: ht.cost, runs: ht.runs, searchCount: hourSearch[h] || 0,
-      promptTokens: ht.promptTokens, completionTokens: ht.completionTokens,
-      cachedTokens: ht.cachedTokens, cacheHitRate: ht.cacheHitRate, totalTokens: ht.totalTokens
-    });
-  }
-  return { totals, chats, models, searchCount, toolCounts, hours };
-}
-
-/**
- * 快照加速版统计：days 维度全部走快照 + 今天实时聚合。
- * 其余维度（chats/models/totals）= 各日快照聚合 + 今天实时。
- * 任一需要的日快照缺失/失效 → 重算该日并回写快照。
- *
- * @returns {Promise<{stats: object, usedSnapshotDays: number, recomputedDays: number}>}
- */
-async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
-  const win = resolveRange(range);
-  const todayKey = dayKeyOf(Date.now());
-  const todayStart = new Date(todayKey + 'T00:00:00').getTime();
-  const dir = path.join(DATA_DIR, 'sessions');
-  let files = [];
-  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { files = []; }
-
-  // 已完结日：直接读按天文件；缺失的才记入待回算
-  const fromTs = win.mode === 'all' ? 0 : win.start;
-  const wantedDays = completedDayKeys(fromTs);
-  const dayAggs = [];   // { day, aggregates }
-  const needDays = [];
-  for (const dayKey of wantedDays) {
-    const agg = loadUsageDayFile(dayKey);
-    if (agg && !isEmptyDayAgg(agg)) dayAggs.push({ day: dayKey, aggregates: agg });
-    else if (!agg) needDays.push(dayKey);
-  }
-
-  // 只有「缺日文件」或「窗口含今天」才碰 sessions/；且按 mtime 裁剪
-  const includesToday = win.end >= todayStart;
-  let archive = null;
-  let recomputed = 0;
-  if (needDays.length) {
-    const minNeed = Math.min(...needDays.map((d) => new Date(d + 'T00:00:00').getTime()));
-    archive = await collectArchiveForWindow(dir, files, minNeed);
-    for (const dayKey of needDays) {
-      const agg = aggregateDayFromArchive(archive, dayKey);
-      if (!agg) continue;
-      saveUsageDayFile(dayKey, agg);   // 固化，下次点用量页不再扫
-      // 空日不进列表：30 天窗口会把「窗口起点→有数据那天」之间的空白日全枚举，
-      // 全 0 的日子既不该占柱图也不该进按天表
-      if (isEmptyDayAgg(agg)) continue;
-      dayAggs.push({ day: dayKey, aggregates: agg });
-      recomputed++;
-    }
-    dayAggs.sort((a, b) => a.day.localeCompare(b.day));
-  }
-
-  // 今天（窗口含今天才需要）：实时聚合，只解析今天 0 点后写过的文件
-  let todayAgg = null;
-  if (includesToday) {
-    if (!archive) archive = await collectArchiveForWindow(dir, files, todayStart);
-    todayAgg = aggregateDayFromArchive(archive, todayKey);
-  }
-
-  // days 行带 searchCount：搜索是会话级计数，原先只在聚合顶层 → 柱图恒 0
-  const byDay = dayAggs.map(({ day, aggregates }) => ({
-    day, ...aggregates.totals, searchCount: Number(aggregates.searchCount) || 0
-  }));
-  // 今天也进 days 表：否则「近 7 天」最后一行永远缺今天（空日除外）
-  if (todayAgg?.totals && !isEmptyDayAgg(todayAgg)) {
-    byDay.push({ day: todayKey, ...todayAgg.totals, searchCount: Number(todayAgg.searchCount) || 0 });
-    byDay.sort((a, b) => a.day.localeCompare(b.day));
-  }
-
-  // 合并各维度：已完结日按天文件 + 今天实时
-  const mergeGroups = (groupsList) => {
-    const map = new Map();
-    for (const groups of groupsList) {
-      for (const g of groups || []) {
-        const key = String(g.key ?? '');
-        if (!map.has(key)) map.set(key, { key, ...g, runs: 0, exactCalls: 0, cost: 0 });
-        const t = map.get(key);
-        t.cost += Number(g.cost) || 0;
-        t.peakCost += Number(g.peakCost) || 0;
-        t.offPeakCost += Number(g.offPeakCost) || 0;
-        t.peakTokens += Number(g.peakTokens) || 0;
-        t.offPeakTokens += Number(g.offPeakTokens) || 0;
-        t.promptTokens += Number(g.promptTokens) || 0;
-        t.completionTokens += Number(g.completionTokens) || 0;
-        t.cachedTokens += Number(g.cachedTokens) || 0;
-        t.totalTokens += Number(g.totalTokens) || 0;
-        t.runs += Number(g.runs) || 0;
-        t.exactCalls += Number(g.exactCalls) || 0;
-      }
-    }
-    let out = [...map.values()];
-    out.sort((a, b) => b.cost - a.cost || b.totalTokens - a.totalTokens);
-    return out;
-  };
-
-  const snapAggs = dayAggs.map((x) => x.aggregates);
-  const totalsAggs = snapAggs.map((a) => a.totals);
-  if (todayAgg) totalsAggs.push(todayAgg.totals);
-  const totals = totalsAggs.reduce((acc, t) => {
-    if (!acc) return { ...t, runs: t.runs, exactCalls: t.exactCalls };
-    return {
-      cost: (acc.cost || 0) + (t.cost || 0),
-      peakCost: (acc.peakCost || 0) + (t.peakCost || 0),
-      offPeakCost: (acc.offPeakCost || 0) + (t.offPeakCost || 0),
-      peakTokens: (acc.peakTokens || 0) + (t.peakTokens || 0),
-      offPeakTokens: (acc.offPeakTokens || 0) + (t.offPeakTokens || 0),
-      promptTokens: (acc.promptTokens || 0) + (t.promptTokens || 0),
-      completionTokens: (acc.completionTokens || 0) + (t.completionTokens || 0),
-      cachedTokens: (acc.cachedTokens || 0) + (t.cachedTokens || 0),
-      totalTokens: (acc.totalTokens || 0) + (t.totalTokens || 0),
-      runs: (acc.runs || 0) + (t.runs || 0),
-      exactCalls: (acc.exactCalls || 0) + (t.exactCalls || 0),
-      hasPeakModel: Boolean(acc.hasPeakModel || t.hasPeakModel)
+   不…9478 tokens truncated…now()).getTime() / 1000),
+      raw_message: '',
+      message: [],
     };
-  }, null) || { cost: 0, peakCost: 0, offPeakCost: 0, peakTokens: 0, offPeakTokens: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cacheHitRate: 0, peakRatio: 0, exactCalls: 0, hasPeakModel: false, runs: 0 };
-  // 派生比率不能相加，重算
-  totals.cacheHitRate = totals.promptTokens ? Math.min(1, totals.cachedTokens / totals.promptTokens) : 0;
-  totals.peakRatio = (totals.peakTokens + totals.offPeakTokens) ? totals.peakTokens / (totals.peakTokens + totals.offPeakTokens) : 0;
 
-  const chats = mergeGroups([...snapAggs.map((a) => a.chats), ...(todayAgg ? [todayAgg.chats] : [])]);
-  const models = mergeGroups([...snapAggs.map((a) => a.models), ...(todayAgg ? [todayAgg.models] : [])])
-    .map((m) => {
-      const { vendor, model } = splitModelLabel(m.key);
-      return { ...m, vendor, model };
-    });
-  let searchCount = snapAggs.reduce((a, x) => a + (x.searchCount || 0), 0) + (todayAgg?.searchCount || 0);
-  const toolCounts = {};
-  for (const a of snapAggs) {
-    for (const [k, v] of Object.entries(a.toolCounts || {})) toolCounts[k] = (toolCounts[k] || 0) + v;
-  }
-  for (const [k, v] of Object.entries(todayAgg?.toolCounts || {})) toolCounts[k] = (toolCounts[k] || 0) + v;
+    if (msgType === 'image') {
+      const fullUrl = this.#toFullUrl(content);
+      event.raw_message = `[CQ:image,file=${fullUrl},url=${fullUrl}]`;
+      event.message = [
+        {
+          type: 'image',
+          data: {
+            file: fullUrl,
+            url: fullUrl,
+            summary: '图片',
+          },
+        },
+      ];
+    } else if (msgType === 'file') {
+      let fileName = '文件';
+      let fileSize = 0;
+      try {
+        const fileObj = JSON.parse(content);
+        fileName = fileObj.name || fileName;
+        fileSize = fileObj.size || fileSize;
+      } catch {}
+      event.raw_message = `[文件: ${fileName}]`;
+      event.message = [
+        {
+          type: 'file',
+          data: { name: fileName, size: fileSize },
+        },
+      ];
+    } else {
+      // Normal text or code
+      event.raw_message = content;
+      event.message = [
+        {
+          type: 'text',
+          data: { text: content },
+        },
+      ];
 
-  // 日文件已在回算时逐个落盘，这里不再写 usage-daily.json
-
-  return {
-    stats: {
-      range: String(range),
-      rangeLabel: win.label,
-      mode: win.mode,
-      totals,
-      searchCount: searchCount || 0,
-      toolCounts: toolCounts || {},
-      days: byDay,
-      hours: todayAgg?.hours || [],
-      chats,
-      models
-    },
-    recomputedDays: recomputed,
-    usedSnapshotDays: wantedDays.length - recomputed
-  };
-}
-
-/** 用配置解析价格（成本只与实际调用的模型有关，与当前选中模型无关）。 */
-/**
- * 取某次调用的单价。
- *
- * 按「渠道：模型 id」优先查 —— 用户可以为某个渠道下的模型单独定价
- * （A6API 的 GLM-5.3-Flash 与 OpenRouter 的可能是两个价）。
- * 查不到再退回裸模型 id（通用价），最后才是全局兜底。
- *
- * ⚠️ 必须与前端展示/批量编辑用的身份一致，否则用户设的渠道价永远不会生效。
- */
-function priceOf(model, vendor) {
-  const cfg = getConfig();
-  if (vendor) {
-    const byVendor = resolveModelPrice(modelLabel(vendor, model), cfg);
-    // 命中自定义价才算数；否则退回通用价（避免渠道名干扰官方表匹配）
-    if (byVendor.source === 'custom') return byVendor;
-  }
-  return resolveModelPrice(model, cfg);
-}
-
-/** 对一批行计价，返回总额与峰谷拆分。 */
-function costOfRows(rows) {
-  const cfg = getConfig();
-  let cost = 0, peakCost = 0, offPeakCost = 0, peakTokens = 0, offPeakTokens = 0;
-  let promptTokens = 0, completionTokens = 0, cachedTokens = 0, exactCalls = 0, hasPeakModel = false;
-  for (const r of rows) {
-    const p = priceOf(r.model, r.vendor);
-    if (p.peak) hasPeakModel = true;
-    const tier = p.peak ? priceAt({ in: p.in, out: p.out, cached: p.cached, peak: p.peak }, r.at) : p;
-    const prompt = Number(r.promptTokens) || 0;
-    const completion = Number(r.completionTokens) || 0;
-    const cached = Math.min(Number(r.cachedTokens) || 0, prompt);
-    const fresh = Math.max(0, prompt - cached);
-    const c = (fresh / 1_000_000) * tier.in + (cached / 1_000_000) * tier.cached + (completion / 1_000_000) * tier.out;
-    cost += c;
-    const tk = prompt + completion;
-    if (isPeakHour(r.at)) { peakCost += c; peakTokens += tk; } else { offPeakCost += c; offPeakTokens += tk; }
-    promptTokens += prompt;
-    completionTokens += completion;
-    cachedTokens += cached;
-    if (r.exact) exactCalls += 1;
-  }
-  return {
-    cost, peakCost, offPeakCost, peakTokens, offPeakTokens,
-    promptTokens, completionTokens, cachedTokens,
-    totalTokens: promptTokens + completionTokens,
-    cacheHitRate: promptTokens ? Math.min(1, cachedTokens / promptTokens) : 0,
-    peakRatio: (peakTokens + offPeakTokens) ? peakTokens / (peakTokens + offPeakTokens) : 0,
-    exactCalls, hasPeakModel, runs: rows.length
-  };
-}
-
-/** 按某个字段分组后各自计价。 */
-function groupBy(rows, field, limit = 0) {
-  const map = new Map();
-  for (const r of rows) {
-    const k = String(r[field] ?? '(未知)');
-    if (!map.has(k)) map.set(k, []);
-    map.get(k).push(r);
-  }
-  let out = [...map.entries()].map(([key, list]) => ({ key, ...costOfRows(list) }));
-  out.sort((a, b) => b.cost - a.cost || b.totalTokens - a.totalTokens);
-  if (limit) out = out.slice(0, limit);
-  return out;
-}
-
-/** 主统计：按天 / 按会话 / 按模型三个维度。
- * 2026-09-19 起优先走"按日快照"路径（历史日聚合固化在 data/usage-daily.json，
- * 只实时算今天），快照层出错时自动回落到旧的实时聚合 —— 用量页绝不能白屏。 */
-async function buildUsageStats({ range = '7' } = {}) {
-  try {
-    const { stats } = await buildUsageStatsWithSnapshots({ range });
-    if (stats && stats.totals) return stats;
-  } catch (error) {
-    console.warn('[usage] 快照统计路径失败，回落实时聚合：', error?.message ?? error);
-  }
-  const { rows, win, searchCount, toolCounts } = await collectUsageRows({ range });
-  const totals = costOfRows(rows);
-  // 单日/24小时场景下"按天"没有意义（只有一行），由前端决定是否隐藏
-  // 按天分桶需要 dayKey 字段
-  for (const r of rows) r.dayKey = dayKeyOf(r.at);
-  // 按天 / 按小时都算出来：回退路径曾经没有 hours，前端 spark 退化成单柱实心块
-  const byDayMap = new Map();
-  for (const r of rows) {
-    const k = r.dayKey;
-    if (!byDayMap.has(k)) byDayMap.set(k, []);
-    byDayMap.get(k).push(r);
-  }
-  const byDay = [...byDayMap.entries()]
-    .map(([day, list]) => ({ day, ...costOfRows(list) }))
-    .sort((a, b) => a.day.localeCompare(b.day));
-  const todayKey2 = dayKeyOf(Date.now());
-  const hours = [];
-  for (let h = 0; h < 24; h++) {
-    const hs = new Date(todayKey2 + 'T00:00:00').getTime() + h * 60 * 60 * 1000;
-    const he = hs + 60 * 60 * 1000 - 1;
-    const ht = costOfRows(rows.filter((r) => r.at >= hs && r.at <= he));
-    hours.push({
-      hour: h, cost: ht.cost, runs: ht.runs,
-      promptTokens: ht.promptTokens, completionTokens: ht.completionTokens,
-      cachedTokens: ht.cachedTokens, cacheHitRate: ht.cacheHitRate, totalTokens: ht.totalTokens
-    });
-  }
-  const chats = groupBy(rows, 'chatKey', 0);
-  // 不截断：截断会让"各行成本之和 ≠ 总成本"，用户核对时会困惑。
-  // 行数多时由前端滚动容器处理。
-  const models = groupBy(rows, 'modelKey', 0).map((m) => {
-    const { vendor, model } = splitModelLabel(m.key);
-    return { ...m, vendor, model };
-  });
-  return {
-    range: String(range),
-    rangeLabel: win.label,
-    mode: win.mode,
-    totals,
-    searchCount: searchCount || 0,
-    toolCounts: toolCounts || {},
-    days: byDay,
-    hours: hours || [],
-    chats,
-    models
-  };
-}
-
-/**
- * 下钻明细：在某个维度取某个值，再按另一个维度展开。
- *   dim/key 定位子集，by 决定展开方式
- * 例：dim=chat&key=group:123&by=model → 该群下各模型的成本
- */
-/**
- * 明细弹窗走按天文件：dim=day 读该日文件；dim=chat/model 跨日取同 key 分组。
- * 对不上（缺文件）返回 null，回落全量扫。
- */
-function tryBreakdownFromDayFiles({ range, dim, key, by }) {
-  if (!dim) return null;
-  // 日文件只有「按会话」「按模型」两份平行聚合，没有 chat×model 交叉表。
-  // 交叉下钻（会话→各模型 / 模型→各群聊）必须回落全量扫 ——
-  // 否则会把 dim 自己的 key 再当成 by 的行（表现为「各模型」里出现群号）。
-  if ((dim === 'chat' && by === 'model') || (dim === 'model' && by === 'chat')) return null;
-  const win = resolveRange(range);
-  const fromTs = win.mode === 'all' ? 0 : win.start;
-  const wantedDays = completedDayKeys(fromTs);
-  const aggs = [];
-  for (const dayKey of wantedDays) {
-    const agg = loadUsageDayFile(dayKey);
-    if (agg) aggs.push({ day: dayKey, aggregates: agg });
-  }
-  if (!aggs.length) return null;
-  const emptyTotals = () => ({
-    cost: 0, peakCost: 0, offPeakCost: 0, peakTokens: 0, offPeakTokens: 0,
-    promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0,
-    runs: 0, exactCalls: 0, cacheHitRate: 0, hasPeakModel: false
-  });
-  const addTotals = (acc, t) => {
-    const o = { ...acc };
-    for (const k of ['cost', 'peakCost', 'offPeakCost', 'peakTokens', 'offPeakTokens',
-      'promptTokens', 'completionTokens', 'cachedTokens', 'totalTokens', 'runs', 'exactCalls']) {
-      o[k] = (Number(acc[k]) || 0) + (Number(t[k]) || 0);
+      // If text mentions @大肥鱼 or aliases, synthesize an at segment
+      const escapedNick = (this.selfNickname || '大肥鱼').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const atPattern = new RegExp(`@(?:${escapedNick}|大肥鱼|小鲸鱼|肥鱼)`, 'i');
+      if (atPattern.test(content)) {
+        event.message.unshift({
+          type: 'at',
+          data: { qq: this.selfId, text: `@${this.selfNickname}` },
+        });
+      }
     }
-    o.hasPeakModel = Boolean(acc.hasPeakModel || t.hasPeakModel);
-    o.cacheHitRate = o.promptTokens ? Math.min(1, o.cachedTokens / o.promptTokens) : 0;
-    return o;
-  };
-  const pack = (sum, groups) => ({
-    range: String(range), dim, key, by,
-    totals: sum,
-    showPeak: sum.hasPeakModel && (sum.peakCost > 0 || sum.offPeakCost > 0),
-    rows: groups.map((g) => ({
-      key: g.key, cost: g.cost,
-      promptTokens: g.promptTokens, completionTokens: g.completionTokens,
-      cachedTokens: g.cachedTokens, totalTokens: g.totalTokens,
-      cacheHitRate: g.cacheHitRate, runs: g.runs, exactCalls: g.exactCalls
-    }))
-  });
 
-  if (dim === 'day') {
-    const hit = aggs.find((x) => x.day === key);
-    if (!hit) return null;
-    const src = by === 'model' ? hit.aggregates.models : hit.aggregates.chats;
-    const groups = (src || []).map((g) => ({ ...g }));
-    const sum = groups.reduce((acc, g) => addTotals(acc, g), emptyTotals());
-    return pack(sum, groups);
-  }
-  const field = dim === 'model' ? 'models' : 'chats';
-  const map = new Map();
-  for (const { day, aggregates } of aggs) {
-    for (const g of (aggregates[field] || [])) {
-      const gk = String(g.key ?? '');
-      if (gk !== String(key)) continue;
-      const bk = by === 'day' ? day : gk;
-      if (!map.has(bk)) map.set(bk, { key: bk, ...emptyTotals() });
-      map.set(bk, addTotals(map.get(bk), g));
+    try {
+      this.onEvent(event);
+    } catch (err) {
+      this.log(`[Fiora] 处理接收消息出错: ${err.message}`);
     }
   }
-  if (!map.size) return null;
-  // by=day 按日期升序（时间序）；其余维度仍按成本降序
-  const groups = [...map.values()].sort(by === 'day'
-    ? (a, b) => String(a.key).localeCompare(String(b.key))
-    : (a, b) => b.cost - a.cost || b.totalTokens - a.totalTokens);
-  const sum = groups.reduce((acc, g) => addTotals(acc, g), emptyTotals());
-  return pack(sum, groups);
-}
 
-async function buildUsageBreakdown({ range = '7', dim = '', key = '', by = '' } = {}) {
-  // 能走按天文件就走：避免每次点明细行都全量扫 sessions/
-  const dayFileHit = tryBreakdownFromDayFiles({ range, dim, key, by });
-  if (dayFileHit) return dayFileHit;
-  const { rows, win } = await collectUsageRows({ range });
-  for (const r of rows) r.dayKey = dayKeyOf(r.at);
-  // dim/by 为 model 时按复合身份匹配（模型 + 供应商）
-  const fieldOf = (d) => (d === 'day' ? 'dayKey' : d === 'model' ? 'modelKey' : 'chatKey');
-  const subset = dim ? rows.filter((r) => String(r[fieldOf(dim)] ?? '') === key) : rows;
-  // 同样不截断：保证明细各项之和 = 该子集总成本
-  const groups = groupBy(subset, fieldOf(by) || 'chatKey', 0);
-  // by=day 按日期升序；groupBy 默认按成本降序，这里纠偏
-  if (by === 'day') groups.sort((a, b) => String(a.key).localeCompare(String(b.key)));
-  const sum = costOfRows(subset);
-  // 峰谷信息跟随子集（弹窗外部上方展示用）
-  return {
-    range: String(range),
-    dim, key, by,
-    totals: sum,
-    showPeak: sum.hasPeakModel && (sum.peakCost > 0 || sum.offPeakCost > 0),
-    rows: groups.map((g) => ({
-      key: g.key,
-      cost: g.cost,
-      promptTokens: g.promptTokens,
-      completionTokens: g.completionTokens,
-      cachedTokens: g.cachedTokens,
-      totalTokens: g.totalTokens,
-      cacheHitRate: g.cacheHitRate,
-      runs: g.runs,
-      exactCalls: g.exactCalls
-    }))
-  };
-}
+  /**
+   * 上传本地/网络/Base64 图片到 Fiora 服务器，返回 /ImageMessage/... 路径
+   */
+  async uploadImage(fileRef) {
+    if (!fileRef) throw new Error('未提供图片文件');
 
-// ── 测试钩子（仅测试 import；生产代码不得依赖）──────────────────────
-export function __testUsageDaily() {
-  return {
-    buildUsageStatsWithSnapshots,
-    buildUsageStats,
-    buildUsageBreakdown,
-    collectUsageRows,
-    loadUsageDaily,
-    saveUsageDaily,
-    completedDayKeys,
-    aggregateDayFromArchive,
-    USAGE_DAILY_FILE
-  };
+    let raw = fileRef;
+    if (typeof raw === 'object' && raw.file) raw = raw.file;
+    if (typeof raw === 'object' && raw.url) raw = raw.url;
+
+    // If already on Fiora or OSS
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (/^\/?ImageMessage\//.test(trimmed)) {
+        return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+      }
+    }
+
+    let buffer;
+    let fileName = 'image.png';
+
+    if (Buffer.isBuffer(raw)) {
+      buffer = raw;
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('data:image/')) {
+        const commaIdx = trimmed.indexOf(',');
+        const meta = trimmed.slice(0, commaIdx);
+        const match = meta.match(/data:image\/([a-zA-Z0-9]+);base64/);
+        const ext = match ? match[1].toLowerCase() : 'png';
+        fileName = `image.${ext === 'jpeg' ? 'jpg' : ext}`;
+        buffer = Buffer.from(trimmed.slice(commaIdx + 1), 'base64');
+      } else if (trimmed.startsWith('base64://')) {
+        buffer = Buffer.from(trimmed.slice(9), 'base64');
+      } else if (trimmed.startsWith('file://')) {
+        try {
+          const localPath = fileURLToPath(trimmed);
+          fileName = path.basename(localPath) || 'image.png';
+          buffer = await fs.promises.readFile(localPath);
+        } catch {
+          const localPath = trimmed.replace(/^file:\/\/\/?/, '');
+          fileName = path.basename(localPath) || 'image.png';
+          buffer = await fs.promises.readFile(decodeURIComponent(localPath));
+        }
+      } else if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/') || fs.existsSync(trimmed)) {
+        fileName = path.basename(trimmed) || 'image.png';
+        buffer = await fs.promises.readFile(trimmed);
+      } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        try {
+          const u = new URL(trimmed);
+          if (u.pathname.startsWith('/ImageMessage/')) {
+            return u.pathname;
+          }
+        } catch {}
+        fileName = path.basename(new URL(trimmed).pathname) || 'image.png';
+        const res = await fetch(trimmed);
+        if (!res.ok) throw new Error(`下载外部图片失败: HTTP ${res.status}`);
+        buffer = Buffer.from(await res.arrayBuffer());
+      } else {
+        try {
+          buffer = Buffer.from(trimmed, 'base64');
+        } catch {
+          throw new Error(`无法识别图片路径: ${trimmed}`);
+        }
+      }
+    } else {
+      throw new Error('不支持的图片类型');
+    }
+
+    if (!buffer || buffer.length === 0) {
+      throw new Error('图片数据为空');
+    }
+
+    let ext = (path.extname(fileName) || '').replace(/^\./, '').toLowerCase();
+    if (!['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
+      if (buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) ext = 'jpg';
+      else if (buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ext = 'png';
+      else if (['GIF87a', 'GIF89a'].includes(buffer.toString('ascii', 0, 6))) ext = 'gif';
+      else if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') ext = 'webp';
+      else ext = 'png';
+      fileName = `image.${ext}`;
+    }
+
+    // Try WebSocket upload first
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      const requestId = crypto.randomUUID();
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            this.#pendingRequests.delete(requestId);
+            reject(new Error('上传图片超时'));
+          }, 30000);
+          this.#pendingRequests.set(requestId, {
+            resolve: (data) => resolve(data.url),
+            reject,
+            timeout,
+          });
+          this.socket.send(JSON.stringify({
+            action: 'upload_image',
+            file: buffer.toString('base64'),
+            fileName,
+            requestId,
+          }));
+        });
+        return result;
+      } catch (wsErr) {
+        this.log(`[Fiora] WS 上传未完成 (${wsErr.message})，回退 HTTP 上传`);
+      }
+    }
+
+    // Fallback: HTTP POST
+    const uploadUrl = `${this.siteUrl}/api/bot/v1/images`;
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      body: JSON.stringify({ file: buffer.toString('base64'), fileName }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `HTTP ${res.status} 上传图片失败`);
+    }
+    const data = await res.json();
+    return data.url;
+  }
+
+  /**
+   * 发送消息段（OneBot 适配层）
+   */
+  async sendSegments(kind, id, segments) {
+    if (!Array.isArray(segments) || !segments.length) throw new Error('Fiora 消息段为空');
+    // 先检查整条消息，避免前面的文字已发送才发现后面有不支持的动作。
+    for (const seg of segments) {
+      if (typeof seg === 'string' || seg?.type === 'text') continue;
+      if (seg?.type !== 'image' && seg?.type !== 'sticker') {
+        throw new Error(`Fiora 不支持消息段：${seg?.type ?? '未知'}`);
+      }
+      if (!seg.data?.file && !seg.data?.url) throw new Error('Fiora 图片缺少文件或地址');
+    }
+    let lastResult;
+    let currentText = '';
+    for (const seg of segments) {
+      if (typeof seg === 'string' || seg.type === 'text') {
+        currentText += typeof seg === 'string' ? seg : (seg.data?.text ?? '');
+        continue;
+      }
+      if (currentText.trim()) await this.sendText(kind, id, currentText.trim());
+      currentText = '';
+      lastResult = await this.sendImage(kind, id, seg.data.file || seg.data.url);
+    }
+    if (currentText.trim()) lastResult = await this.sendText(kind, id, currentText.trim());
+    if (!lastResult) throw new Error('Fiora 消息内容为空');
+    return lastResult;
+  }
+
+  assertSendOptions({ replyToMessageId, atUserId } = {}) {
+    if (replyToMessageId != null || atUserId != null) {
+      throw new Error('Fiora 暂不支持引用或定向 @，请改发普通消息');
+    }
+  }
+
+  async sendText(kind, id, text, options = {}) {
+    this.assertSendOptions(options);
+    const content = String(text ?? '');
+    if (kind === 'private') {
+      return this.sendPrivateMsg(id, content);
+    }
+    return this.sendGroupMsg(id, content);
+  }
+
+  /**
+   * 发送表情（OneBot 适配层）
+   */
+  async sendSticker(kind, id, imageUrl, { replyToMessageId = null, atUserId = null } = {}) {
+    return this.sendImage(kind, id, imageUrl, { replyToMessageId, atUserId });
+  }
+
+  /**
+   * 发送图片（OneBot 适配层，自动上传到 Fiora 并作为图片气泡呈现）
+   */
+  async sendImage(kind, id, fileRef, options = {}) {
+    this.assertSendOptions(options);
+    try {
+      const rawRef = typeof fileRef === 'object' && fileRef?.file ? fileRef.file : fileRef;
+      const conversationId = kind === 'private'
+        ? (id.length === 48 ? id : getFriendId(this.selfId, id))
+        : id;
+      const fioraUrl = await this.uploadImage(rawRef);
+      return this.sendRaw(conversationId, fioraUrl, 'image');
+    } catch (err) {
+      this.log(`[Fiora] 发送图片失败: ${err.message}`);
+      throw err;
+    }
+  }
+
+  /**
+   * 戳一戳（OneBot 适配层）
+   */
+  async sendPoke() {
+    throw new Error('Fiora 不支持拍一拍');
+  }
+
+  /**
+   * 获取群信息（OneBot 适配层）
+   */
+  async getGroupInfo(groupId) {
+    return { group_id: String(groupId), group_name: await this.getChatName('group', groupId) };
+  }
+
+  async getConversations() {
+    if (this.conversationCache && Date.now() - this.conversationCacheAt < 30000) {
+      return this.conversationCache;
+    }
+    if (this.conversationRequest) return this.conversationRequest;
+    this.conversationRequest = (async () => {
+      const res = await fetch(`${this.siteUrl}/api/bot/v1/conversations`, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`获取 Fiora 会话失败: HTTP ${res.status}`);
+      const data = await res.json();
+      if (!Array.isArray(data.conversations)) throw new Error('Fiora 会话列表格式错误');
+      this.conversationCache = data.conversations;
+      this.conversationCacheAt = Date.now();
+      return data.conversations;
+    })();
+    try { return await this.conversationRequest; }
+    finally { this.conversationRequest = null; }
+  }
+
+  privatePeerId(conversationId) {
+    const id = String(conversationId);
+    if (this.selfId && id.length === this.selfId.length * 2) {
+      if (id.startsWith(this.selfId)) return id.slice(this.selfId.length);
+      if (id.endsWith(this.selfId)) return id.slice(0, -this.selfId.length);
+    }
+    return id;
+  }
+
+  async getChatName(kind, id) {
+    const conversations = await this.getConversations();
+    const item = conversations.find((c) => c.type === kind &&
+      (String(c.id) === String(id) || (kind === 'private' && this.privatePeerId(c.id) === String(id))));
+    return item ? String(item.name || '') : '';
+  }
+
+  /**
+   * 发送群消息
+   */
+  async sendGroupMsg(groupId, message) {
+    if (Array.isArray(message)) {
+      return this.sendSegments('group', groupId, message);
+    }
+    if (message && typeof message === 'object') {
+      return this.sendSegments('group', groupId, [message]);
+    }
+    const text = typeof message === 'string' ? message : this.#extractText(message);
+    if (!text.trim()) throw new Error('Fiora 消息内容为空');
+
+    const cqMatch = text.match(/^\[CQ:image,file=([^,\]]+).*?\]$/i);
+    if (cqMatch) {
+      return this.sendImage('group', groupId, cqMatch[1]);
+    }
+
+    return this.sendRaw(groupId, text, 'text');
+  }
+
+  /**
+   * 发送私聊消息
+   */
+  async sendPrivateMsg(userId, message) {
+    if (Array.isArray(message)) {
+      return this.sendSegments('private', userId, message);
+    }
+    if (message && typeof message === 'object') {
+      return this.sendSegments('private', userId, [message]);
+    }
+    const text = typeof message === 'string' ? message : this.#extractText(message);
+    if (!text.trim()) throw new Error('Fiora 消息内容为空');
+
+    const cqMatch = text.match(/^\[CQ:image,file=([^,\]]+).*?\]$/i);
+    if (cqMatch) {
+      return this.sendImage('private', userId, cqMatch[1]);
+    }
+
+    const conversationId = userId.length === 48 ? userId : getFriendId(this.selfId, userId);
+    return this.sendRaw(conversationId, text, 'text');
+  }
+
+  /** 供发送队列与直接调用共用的 Fiora 文本分段规则。 */
+  splitText(content, max = this.maxTextLength) {
+    return splitForFiora(content, Math.min(max, this.maxTextLength));
+  }
+
+  /** 基础消息发送：通过 WebSocket 实时上报（网络异常时带 HTTP 回退）。 */
+  async sendRaw(conversationId, content, type = 'text') {
+    const parts = type === 'text' ? this.splitText(content) : [content];
+    if (parts.length <= 1) return this.#sendRawMessage(conversationId, parts[0] ?? '', type);
+
+    const sent = [];
+    for (const part of parts) {
+      try {
+        const receipt = await this.#sendRawMessage(conversationId, part, type);
+        sent.push({ content: part, message_id: receipt.message_id });
+      } catch (error) {
+        // 已成功的分段保留回执；停止后续发送，不自动重发整段造成重复。
+        error.sent = sent;
+        throw error;
+      }
+    }
+    return { message_id: sent.at(-1).message_id, sent };
+  }
+
+  async #sendRawMessage(conversationId, content, type) {
+    const requestId = crypto.randomUUID();
+
+    if (!this.connected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      // Fallback to HTTP POST if WebSocket is briefly reconnecting
+      return this.#sendViaHttp(conversationId, content, requestId, type);
+    }
+
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.#pendingRequests.delete(requestId);
+        // Timeout over WS, try HTTP fallback
+        this.#sendViaHttp(conversationId, content, requestId, type).then(resolve).catch(reject);
+      }, 15000);
+
+      this.#pendingRequests.set(requestId, {
+        resolve: (data) => data.id
+          ? resolve({ message_id: data.id })
+          : reject(new Error('Fiora 发送回执缺少消息 ID')),
+        reject,
+        timeout,
+      });
+
+      this.socket.send(JSON.stringify({
+        action: 'send',
+        conversationId,
+        content,
+        type,
+        requestId,
+      }));
+    });
+  }
+
+  async #sendViaHttp(conversationId, content, requestId, type = 'text') {
+    const url = `${this.siteUrl}/api/bot/v1/messages`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      body: JSON.stringify({ conversationId, content, type, requestId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (!data?.id) throw new Error('Fiora 发送回执缺少消息 ID');
+    return { message_id: data.id };
+  }
+
+  #extractText(message) {
+    if (typeof message === 'string') return message.trim();
+    if (Array.isArray(message)) {
+      return message
+        .map((seg) => {
+          if (typeof seg === 'string') return seg;
+          if (seg.type === 'text') return seg.data?.text ?? '';
+          if (seg.type === 'image') return seg.data?.file ?? '[图片]';
+          if (seg.type === 'at') return seg.data?.qq ? `@${seg.data.qq} ` : '';
+          return '';
+        })
+        .join('')
+        .trim();
+    }
+    if (message && typeof message === 'object') {
+      if (message.type === 'text') return String(message.data?.text || '').trim();
+      if (message.type === 'image') return String(message.data?.file || '[图片]').trim();
+    }
+    return String(message || '').trim();
+  }
+
+  // 兼容 QQ-agent 常用 OneBot API 调用
+  async call(action, params = {}) {
+    if (action === 'get_login_info') {
+      return this.selfInfo || { user_id: this.selfId, nickname: this.selfNickname };
+    }
+    if (action === 'send_group_msg') {
+      return this.sendGroupMsg(params.group_id, params.message);
+    }
+    if (action === 'send_private_msg') {
+      return this.sendPrivateMsg(params.user_id, params.message);
+    }
+    if (action === 'get_group_member_info') {
+      return this.getGroupMemberInfo(params.group_id, params.user_id);
+    }
+    if (action === 'get_group_member_list') {
+      return this.getGroupMemberList(params.group_id);
+    }
+    if (action === 'get_group_info') {
+      return this.getGroupInfo(params.group_id);
+    }
+    if (action === 'get_group_list') {
+      return (await this.getConversations()).filter((c) => c.type === 'group')
+        .map((c) => ({ group_id: String(c.id), group_name: String(c.name || c.id) }));
+    }
+    if (action === 'get_friend_list') {
+      return (await this.getConversations()).filter((c) => c.type === 'private')
+        .map((c) => ({ user_id: this.privatePeerId(c.id), nickname: String(c.name || c.id) }));
+    }
+    if (action === 'get_msg') {
+      return this.getMsg(params.message_id);
+    }
+    if (action === 'get_image') {
+      const fullUrl = this.#toFullUrl(params.file);
+      return { file: fullUrl, url: fullUrl };
+    }
+    throw new Error(`Fiora 不支持 OneBot 动作：${action}`);
+  }
+
+  async getGroupMemberInfo(groupId, userId) {
+    const members = await this.getGroupMemberList(groupId);
+    return members.find((m) => m.user_id === userId) || { user_id: userId, nickname: '群友', card: '群友' };
+  }
+
+  async getGroupMemberList(groupId) {
+    const members = [];
+    const visited = new Set();
+    let after = '';
+    do {
+      const query = new URLSearchParams({ conversationId: String(groupId), limit: '100' });
+      if (after) query.set('after', after);
+      const url = `${this.siteUrl}/api/bot/v1/members?${query}`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`获取 Fiora 成员失败: HTTP ${res.status}`);
+      const data = await res.json();
+      if (!Array.isArray(data.members)) throw new Error('Fiora 成员列表格式错误');
+      members.push(...data.members.map((m) => ({
+        user_id: String(m.id),
+        nickname: m.name,
+        card: m.name,
+        avatar: m.avatar || '',
+      })));
+      after = data.next ? String(data.next) : '';
+      if (after && visited.has(after)) throw new Error('Fiora 成员分页游标重复');
+      if (after) visited.add(after);
+    } while (after);
+    return members;
+  }
+
+  async getMsg(messageId) {
+    try {
+      const url = `${this.siteUrl}/api/bot/v1/messages/${messageId}`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const m = data.message;
+      return {
+        message_id: m.id,
+        sender: { user_id: m.user?.id, nickname: m.user?.name, card: m.user?.name },
+        message: m.content,
+      };
+    } catch {
+      return null;
+    }
+  }
 }

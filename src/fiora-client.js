@@ -5,6 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { splitForFiora } from './md-to-plain.js';
 
+const EventPollInterval = 30000;
+const EventPollPageLimit = 20;
+const EventDeduplicationWindow = 10 * 60 * 1000;
+
 export function getFioraRuntimeHeaders(platform = process.platform, env = process.env) {
   return {
     'X-Fiora-Bot-Platform': platform,
@@ -52,6 +56,10 @@ export class FioraClient {
   #pingTimer;
   #failedAttempts;
   #pendingRequests;
+  #eventPollTimer;
+  #eventPollAbort;
+  #eventCursor;
+  #recentEvents = new Map();
 
   onStatus(fn) {
     this.statusListeners.add(fn);
@@ -99,6 +107,7 @@ export class FioraClient {
 
   async close() {
     this.#closedByUs = true;
+    this.#stopEventPoll();
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
     if (this.#pingTimer) clearInterval(this.#pingTimer);
     this.#reconnectTimer = null;
@@ -185,6 +194,7 @@ export class FioraClient {
         this.allowPrivate = !!data.scope?.allowPrivate;
         this.conversationCache = null;
         this.#setStatus(true);
+        this.#startEventPoll(socket);
         this.log(`[Fiora] 身份初始化完成: ${this.selfNickname} (${this.selfId})，授权群数: ${this.allowedGroupIds.length}`);
         return;
       }
@@ -242,6 +252,7 @@ export class FioraClient {
   }
 
   #handleDisconnect(reason) {
+    this.#stopEventPoll();
     if (this.#pingTimer) clearInterval(this.#pingTimer);
     this.#pingTimer = null;
     const socket = this.socket;
@@ -261,6 +272,83 @@ export class FioraClient {
     }, delayMs);
   }
 
+  #stopEventPoll() {
+    clearTimeout(this.#eventPollTimer);
+    this.#eventPollTimer = undefined;
+    this.#eventPollAbort?.abort();
+    this.#eventPollAbort = undefined;
+  }
+
+  #startEventPoll(socket) {
+    if (this.#eventPollAbort || this.socket !== socket) return;
+    const controller = new AbortController();
+    this.#eventPollAbort = controller;
+    const { signal } = controller;
+    const poll = async () => {
+      let delay = EventPollInterval;
+      let pollAgain = true;
+      try {
+        for (let page = 0; page < EventPollPageLimit; page++) {
+          const url = new URL('/api/bot/v1/events', this.siteUrl);
+          url.searchParams.set('limit', '100');
+          const cursor = this.#eventCursor;
+          if (cursor) url.searchParams.set('cursor', cursor);
+          const response = await fetch(url, {
+            headers: { Authorization: `Bearer ${this.apiKey}` },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+            redirect: 'error',
+          });
+          if (signal.aborted) return;
+          if (response.status === 404) {
+            pollAgain = false;
+            this.log('[Fiora] 当前服务端不支持断线补收，将继续接收实时消息');
+            break;
+          }
+          if (cursor && [400, 409].includes(response.status)) {
+            this.log('[Fiora] 消息恢复游标已失效，断线缺口可能无法补齐，将从当前时间继续');
+            this.#eventCursor = undefined;
+            continue;
+          }
+          if (response.status === 429) {
+            const seconds = Number(response.headers.get('retry-after'));
+            delay = Number.isFinite(seconds) && seconds > 0 ? Math.max(delay, seconds * 1000) : 60000;
+            break;
+          }
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const result = await response.json();
+          if (signal.aborted) return;
+          if (!Array.isArray(result?.events) || typeof result.cursor !== 'string' || !result.cursor
+            || typeof result.hasMore !== 'boolean' || (result.hasMore && result.cursor === cursor)) {
+            throw new Error('消息恢复响应无效');
+          }
+          this.#pruneRecentEvents();
+          for (const event of result.events) {
+            if (signal.aborted) return;
+            if (event?.type === 'message.created') this.#handleIncomingMessage(event.message);
+          }
+          if (signal.aborted) return;
+          this.#eventCursor = result.cursor;
+          if (!result.hasMore) break;
+        }
+      } catch (error) {
+        if (!signal.aborted) this.log(`[Fiora] 补收消息失败: ${error.message}`);
+      } finally {
+        if (!signal.aborted && pollAgain) {
+          this.#eventPollTimer = setTimeout(poll, delay);
+          this.#eventPollTimer.unref?.();
+        }
+      }
+    };
+    void poll();
+  }
+
+  #pruneRecentEvents(now = Date.now()) {
+    for (const [id, seenAt] of this.#recentEvents) {
+      if (now - seenAt <= EventDeduplicationWindow) break;
+      this.#recentEvents.delete(id);
+    }
+  }
+
   #toFullUrl(pathStr) {
     if (!pathStr) return '';
     const str = String(pathStr).trim();
@@ -275,9 +363,14 @@ export class FioraClient {
   }
 
   #handleIncomingMessage(msg) {
-    if (!msg || !msg.id || !msg.conversationId) return;
+    if (!msg || !msg.id || !msg.conversationId || msg.deleted) return;
     // Filter out our own messages
     if (msg.user?.id && String(msg.user.id) === String(this.selfId)) return;
+    const receivedAt = Date.now();
+    this.#pruneRecentEvents(receivedAt);
+    const messageId = String(msg.id);
+    if (this.#recentEvents.has(messageId)) return;
+    this.#recentEvents.set(messageId, receivedAt);
 
     const convId = String(msg.conversationId);
     const isGroup = convId.length !== 48 || this.allowedGroupIds.includes(convId);

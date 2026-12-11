@@ -17,6 +17,10 @@ async function gateway(t, { websocket = false, omitFirstAck = false, rejectHttpA
   let firstFrameResolve;
   const firstFrame = new Promise((resolve) => { firstFrameResolve = resolve; });
   const server = http.createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/api/bot/v1/messages') {
+      res.writeHead(404).end();
+      return;
+    }
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const data = JSON.parse(raw);

@@ -30,8 +30,7 @@ import { skillManager as defaultSkillManager } from './skills/manager.js';
 
 const registry = new Map();
 
-/** 注册一个工具。重复注册同 id 会覆盖（后注册的生效）。 */
-export function registerTool(def) {
+export function validateToolDefinition(def) {
   if (!def?.id) throw new Error('工具必须提供 id');
   if (!def?.name) throw new Error(`工具 ${def.id} 必须提供 name`);
   if (typeof def?.execute !== 'function') throw new Error(`工具 ${def.id} 必须提供 execute 函数`);
@@ -40,6 +39,11 @@ export function registerTool(def) {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(String(def.id))) {
     throw new Error(`工具 id 不符合 OpenAI 函数名规范 [a-zA-Z0-9_-]{1,64}：${def.id}`);
   }
+}
+
+/** 注册一个工具。重复注册同 id 会覆盖（后注册的生效）。 */
+export function registerTool(def) {
+  validateToolDefinition(def);
   registry.set(def.id, Object.freeze({
     category: 'system',
     icon: '🔧',

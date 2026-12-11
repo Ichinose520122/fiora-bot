@@ -24,10 +24,11 @@
 //   4. 生命周期真实性：禁用一定调 deactivate，避免"开关关了但监听器还在"
 
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { format } from 'node:util';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { registerTool, unregisterTool, unregisterToolsBySkill, getTool, listTools } from './tool-registry.js';
+import { registerTool, unregisterTool, unregisterToolsBySkill, getTool, listTools, validateToolDefinition } from './tool-registry.js';
 import { skillManager } from './skills/manager.js';
 import { normalizeManifest, isManifestUsable, SKILL_API_VERSION, kindOfDir } from './skills/manifest.js';
 import { skillErrorText } from './skills/errors.js';
@@ -40,6 +41,26 @@ import { skillErrorText } from './skills/errors.js';
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SKILLS_DIR = path.resolve(APP_ROOT, 'skills');
 const PLUGINS_DIR = path.resolve(APP_ROOT, 'plugins');
+
+let moduleGeneration = 0;
+const reloadRootParam = 'fiora-extension-root';
+const reloadGenerationParam = 'fiora-extension-generation';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const resolved = nextResolve(specifier, context);
+    if (!context.parentURL?.startsWith('file:') || !resolved.url.startsWith('file:')) return resolved;
+    const parent = new URL(context.parentURL);
+    const root = parent.searchParams.get(reloadRootParam);
+    if (!root || !resolved.url.startsWith(root) || resolved.url.startsWith(`${root}node_modules/`)) return resolved;
+
+    // Give local ESM dependencies the same generation as their entry point.
+    const local = new URL(resolved.url);
+    local.searchParams.set(reloadRootParam, root);
+    local.searchParams.set(reloadGenerationParam, parent.searchParams.get(reloadGenerationParam));
+    return { ...resolved, url: local.href };
+  },
+});
 
 /**
  * 旧插件清单的 prompt 是 `{ when, examples[], instruction }` 形态，
@@ -68,7 +89,7 @@ function adaptLegacyPrompt(raw, manifest) {
  * 构造暴露给 Skill 的安全 API。
  * 与旧插件 API 的差别：多了 config / hook 注册 / 能力查询，但仍然只给白名单能力。
  */
-function createSkillApi(skillId, permissions = []) {
+function createSkillApi(skillId, permissions, addTool) {
   const has = (name) => permissions.includes(name);
   return {
     // 注册工具（自动加 skillId 前缀 + 绑定来源，便于开关联动与批量清理）
@@ -88,7 +109,7 @@ function createSkillApi(skillId, permissions = []) {
       if (existing && existing.skillId && existing.skillId !== skillId) {
         console.warn(`[skill] ⚠️ 工具 id 冲突：${prefixedId} 已由 ${existing.skillId} 注册，${skillId} 的同名工具会覆盖它`);
       }
-      registerTool({ ...def, id: prefixedId, skillId, _plugin: skillId });
+      addTool({ ...def, id: prefixedId, skillId, _plugin: skillId });
       return prefixedId;
     },
     // 读取本 Skill 的配置（默认值已由 manifest.settings 合并）
@@ -300,9 +321,10 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
 
   let mod;
   try {
-    const entryUrl = pathToFileURL(entryPath).href;
-    // 加时间戳强制重新加载（热重载用）
-    mod = await import(`${entryUrl}?t=${Date.now()}`);
+    const entryUrl = pathToFileURL(fs.realpathSync(entryPath));
+    entryUrl.searchParams.set(reloadRootParam, pathToFileURL(fs.realpathSync(dir) + path.sep).href);
+    entryUrl.searchParams.set(reloadGenerationParam, String(++moduleGeneration));
+    mod = await import(entryUrl.href);
   } catch (error) {
     const msg = `加载失败：${error.message}`;
     if (hadPrevious) {
@@ -329,52 +351,29 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
   }
 
   const permissions = Array.isArray(found.raw.permissions) ? found.raw.permissions : [];
-  const api = createSkillApi(manifest.id, permissions);
 
-  // ── 新旧交替的顺序闸（2026-09 修订版）────────────────────────────────────
-  // 目标有两个，且互相牵制：
-  //   A. 新 setup 抛错 → 旧实例必须完好保留（stale-but-working 优于 down）；
-  //   B. 新 setup 成功 → 新工具不能被旧实例的清理误删。
-  //
-  // 解法：把旧实例的退役拆成两段，夹住新 setup：
-  //   第一段（setup 前）：只做"停副作用"——deactivate（停定时器/监听）。
-  //     工具和能力**先不清**：万一 setup 抛错要走"保留旧实例"分支，清了就没了。
-  //   第二段（setup 成功后）：清旧能力、从 registry 摘掉旧实例（不走
-  //     unregister——它会 dispose + unregisterToolsBySkill(同 id)，把新工具
-  //     一起删掉），最后 register 新实例。旧工具里"新版本没再注册"的孤儿 id
-  //     由 loadPlugins 末尾的孤儿清扫兜底。
-  //   · setup 抛错：deactivate 过了要补一个 activate 把旧实例救活，
-  //     工具/能力/注册表全程未动，旧实例恢复原状继续跑。
-  //   · setup 成功：新实例接管，无幽灵。
-  const prevSkill = skillManager.registry.get(manifest.id);
-  const prevWasLive = prevSkill && !prevSkill.loadError;
-  if (prevWasLive) {
-    try {
-      if (typeof prevSkill.deactivate === 'function') prevSkill.deactivate({ reason: 'reload' });
-    } catch (error) { log(`[skill] ⚠️ ${manifest.id} 旧实例 deactivate 失败：${error?.message ?? error}`); }
-  }
-
+  const stagedTools = new Map();
   const toolIds = [];
-  const collectingRegister = (def) => {
-    const id = api.registerTool(def);
-    toolIds.push(id);
-    return id;
-  };
-  const apiWithCollect = { ...api, registerTool: collectingRegister };
+  let committed = false;
+  let disposed = false;
+  const api = createSkillApi(manifest.id, permissions, (def) => {
+    if (disposed) throw new Error('Skill 已卸载');
+    validateToolDefinition(def);
+    if (committed) registerTool(def);
+    else stagedTools.set(def.id, def);
+    if (!toolIds.includes(def.id)) toolIds.push(def.id);
+  });
 
-  // 跑新 setup。此时旧实例只停了副作用（deactivate），工具/能力/注册表未动 ——
-  // 抛错就走下面的"救活旧实例"分支。
   try {
-    if (setupFn) await setupFn(apiWithCollect);
+    if (setupFn) await setupFn(api);
   } catch (error) {
-    // 注册失败：把已注册的工具回滚，避免"半个 Skill"残留在工具列表里
-    if (toolIds.length) unregisterToolsBySkill(manifest.id);
+    disposed = true;
+    stagedTools.clear();
+    try { await mod.dispose?.(); } catch (cleanupError) {
+      log(`[skill] ⚠️ ${manifest.id} 清理失败的新实例时出错：${cleanupError.message}`);
+    }
     const msg = `注册失败：${error.message}`;
     if (hadPrevious) {
-      // 救活旧实例：deactivate 过了要补 activate（对话记忆这类 Skill 的
-      // 后台定时器就靠它恢复）。工具/能力/注册表全程未动，恢复原状。
-      try { if (typeof prevSkill.activate === 'function') prevSkill.activate({ reason: 'reload-failed' }); }
-      catch (e2) { log(`[skill] ⚠️ ${manifest.id} 旧实例激活失败：${e2?.message ?? e2}`); }
       skillManager.errors.set(manifest.id, `${msg}（已沿用旧版本继续运行）`);
       log(`[skill] ❌ ${manifest.id}：${msg} —— 已保留旧版本继续运行`);
       return { dir, loaded: false, id: manifest.id, error: `${msg}（保留旧版本）` };
@@ -382,20 +381,6 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
     const r = failRegister(manifest.id, msg);
     log(`[skill] ❌ ${manifest.id}：${msg}`);
     return r;
-  }
-
-  // setup 成功：完成旧实例退役的第二段。
-  // ⚠️ 不能走 skillManager.unregister —— 它会 dispose（内部 unregisterToolsBySkill
-  // 同 id）把**新注册的工具**一起删掉。这里手动收尾：
-  //   · 清旧能力（新 setup 注册的能力马上会在 register() 里重新登记）
-  //   · 从 registry 摘掉旧实例，让下面 register() 看不到 prev、不会触发其内置
-  //     的 dispose 路径。
-  // 旧工具不在这里清：新 setup 用 registerTool 覆盖了同 id 定义，旧版本独有
-  // （新版本没注册）的旧 id 由"loader 级孤儿清扫"兜底（见 loadPlugins 末尾）。
-  if (prevSkill) {
-    skillManager.capabilities.removeOwner(manifest.id);
-    skillManager.registry.unregister(manifest.id);
-    skillManager.errors.delete(manifest.id);
   }
 
   // 旧 plugin.json 的 tools[] 是**说明性元数据**（加载器不消费，工具靠入口 registerTool 注册）。
@@ -423,16 +408,17 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
     relDir: path.relative(APP_ROOT, dir).replace(/\\/g, '/'),
     // 目录语义类型：'plugin'（确定性型）/ 'skill'（LLM 型）/ null（自定义根，不判定）
     kind,
-    api: apiWithCollect,
+    api,
     toolIds,
     // 生命周期与扩展点（可选）
     available: typeof mod.available === 'function' ? mod.available : null,
     availableReason: '',
     activate: typeof mod.activate === 'function' ? mod.activate : null,
     deactivate: typeof mod.deactivate === 'function' ? mod.deactivate : null,
-    dispose: typeof mod.dispose === 'function' ? () => {
-      try { mod.dispose(); } finally { unregisterToolsBySkill(manifest.id); }
-    } : () => { unregisterToolsBySkill(manifest.id); },
+    dispose: () => {
+      disposed = true;
+      try { mod.dispose?.(); } finally { unregisterToolsBySkill(manifest.id); }
+    },
     hooks: (mod.hooks && typeof mod.hooks === 'object') ? mod.hooks : {},
     providers: (mod.providers && typeof mod.providers === 'object') ? mod.providers : {},
     promptSections: typeof mod.promptSections === 'function' ? mod.promptSections : null
@@ -440,12 +426,12 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
   skill.loadError = null;
 
   const r = skillManager.register(skill);
-  if (!r.ok) {
-    // 管理器拒绝（如 id 冲突校验失败）：已注册的工具必须回滚，否则留下无 Skill 的孤儿工具
-    if (toolIds.length) unregisterToolsBySkill(manifest.id);
-    const r2 = failRegister(manifest.id, r.error);
-    return r2;
-  }
+  if (!r.ok) return failRegister(manifest.id, r.error);
+  // register() completes the old instance's disposal before the new tools appear.
+  for (const definition of stagedTools.values()) registerTool(definition);
+  stagedTools.clear();
+  committed = true;
+  skillManager.errors.delete(manifest.id);
 
   // 两型语义校验：把"放错目录导致功能静默失效"变成启动时的明确警告
   lintKindPlacement(kind, skill, log);
@@ -486,7 +472,15 @@ async function loadSkillRoot(rootDir, { log = console.log, label = 'skill' } = {
  * 加载全部 Skill（skills/ + plugins/）。
  * 幂等：重复调用会重新加载并覆盖同 id 的 Skill（热重载依赖这个语义）。
  */
-export async function loadPlugins({ log = console.log, roots = null } = {}) {
+let pendingLoad = Promise.resolve();
+
+export function loadPlugins(options = {}) {
+  const load = pendingLoad.then(() => loadAllPlugins(options));
+  pendingLoad = load.catch(() => {});
+  return load;
+}
+
+async function loadAllPlugins({ log = console.log, roots = null } = {}) {
   const skillsRoot = roots?.skills ? path.resolve(roots.skills) : SKILLS_DIR;
   const pluginsRoot = roots?.plugins ? path.resolve(roots.plugins) : PLUGINS_DIR;
   skillManager.setLog(log);
@@ -531,13 +525,14 @@ export async function loadPlugins({ log = console.log, roots = null } = {}) {
  * 因此整体重新扫描；但**不会**清空工具注册表 —— 逐个 Skill 注册时会覆盖同 id，
  * 旧 Skill 若已删除则需要显式清理，所以先按现存目录对比出被删除的 id。
  */
-export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = null } = {}) {
+export function watchPlugins({ log = console.log, reload = loadPlugins, roots: rootsOpt = null } = {}) {
   const skillsRoot = rootsOpt?.skills ? path.resolve(rootsOpt.skills) : SKILLS_DIR;
   const pluginsRoot = rootsOpt?.plugins ? path.resolve(rootsOpt.plugins) : PLUGINS_DIR;
   const roots = [skillsRoot, pluginsRoot].filter((d) => fs.existsSync(d));
   if (!roots.length) return null;
 
   let reloadTimer = null;
+  let closed = false;
   let reloading = false;      // 重入保护：一次 reload 超 500ms 时，防抖计时器可能再触发第二次
   let pendingAgain = false;   // reload 期间又来了变化 → 结束后再补一轮
   const watchers = [];
@@ -546,8 +541,7 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
     reloading = true;
     try {
       log(`[skill] 检测到变化：${filename || ''}，重新扫描…`);
-      const result = await loadPlugins({ log, roots: { skills: skillsRoot, plugins: pluginsRoot } });
-      if (typeof onReload === 'function') onReload(result);
+      await reload({ log, roots: { skills: skillsRoot, plugins: pluginsRoot } });
     } catch (error) {
       log(`[skill] 热重载失败：${error?.message ?? error}`);
     } finally {
@@ -556,6 +550,7 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
     }
   };
   const scheduleReload = (filename) => {
+    if (closed) return;
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => { runReload(filename).catch(() => {}); }, 500);
   };
@@ -568,7 +563,11 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
     }
   }
   log(`[skill] 热重载已启用（监听 ${roots.map((r) => path.basename(r)).join(' + ')}）`);
-  return { close: () => { for (const w of watchers) { try { w.close(); } catch { /* ignore */ } } } };
+  return { close: () => {
+    closed = true;
+    clearTimeout(reloadTimer);
+    for (const w of watchers) { try { w.close(); } catch { /* ignore */ } }
+  } };
 }
 
 /** 卸载一个 Skill（含工具回收）。 */
