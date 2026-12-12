@@ -37,7 +37,22 @@ function loadChat(chatKey) {
   return { chatKey, nextLocalId: 1, messages: [] };
 }
 
+// The server replays overlapping pages after a restart. Keep only recent
+// Fiora IDs when local history is cleared or trimmed, never the removed text.
+function rememberRemoved(state, entries) {
+  const now = Date.now();
+  for (const entry of entries) {
+    if (entry.self || entry.ts < now - RecentIncomingWindow || typeof entry.mid !== 'string' || !/^[a-f0-9]{24}$/i.test(entry.mid)) continue;
+    (state.removedIncoming ??= []).push({ mid: entry.mid, until: now + RecentIncomingWindow });
+  }
+}
+
 function saveChat(state) {
+  if (state.removedIncoming?.[0]?.until <= Date.now()) {
+    const now = Date.now();
+    state.removedIncoming = state.removedIncoming.filter(record => record.until > now);
+    if (!state.removedIncoming.length) delete state.removedIncoming;
+  }
   fs.mkdirSync(MESSAGES_DIR, { recursive: true });
   const tmp = `${chatFile(state.chatKey)}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 1), 'utf8');
@@ -57,7 +72,13 @@ export class ChatStore {
     const now = Date.now();
     let seen = this.recentIncoming.get(chat);
     if (!seen || now - seen.at >= RecentIncomingWindow) {
-      seen = { at: now, ids: new Set(chat.messages.filter(entry => !entry.self && entry.mid != null && entry.ts >= now - RecentIncomingWindow).map(entry => String(entry.mid))) };
+      seen = { at: now, ids: new Set() };
+      for (const entry of chat.messages) {
+        if (!entry.self && entry.mid != null && entry.ts >= now - RecentIncomingWindow) seen.ids.add(String(entry.mid));
+      }
+      for (const record of chat.removedIncoming || []) {
+        if (record.until > now) seen.ids.add(record.mid);
+      }
       this.recentIncoming.set(chat, seen);
     }
     return seen.ids.has(String(messageId));
@@ -118,13 +139,17 @@ export class ChatStore {
       atNames: (Array.isArray(atNames) ? atNames : []).map((n) => String(n ?? '')).filter(Boolean).slice(0, 20)
     };
     st.messages.push(entry);
-    const trimmed = this.maxPerChat > 0 && st.messages.length > this.maxPerChat
-      ? st.messages.splice(0, st.messages.length - this.maxPerChat) : undefined;
+    const previousRemoved = st.removedIncoming;
+    const previousCount = previousRemoved?.length || 0;
+    const trimmed = this.#trim(st);
     try {
       saveChat(st);
     } catch (error) {
       st.messages.pop();
-      if (trimmed?.length) st.messages.unshift(...trimmed);
+      if (trimmed?.length) {
+        st.messages = trimmed.concat(st.messages);
+        st.removedIncoming = previousRemoved?.slice(0, previousCount);
+      }
       st.nextLocalId = entry.id;
       throw error;
     }
@@ -329,7 +354,13 @@ export class ChatStore {
     const ids = new Set((Array.isArray(localIds) ? localIds : [localIds]).map(Number));
     if (!ids.size) return 0;
     const before = st.messages.length;
-    st.messages = st.messages.filter((m) => !ids.has(m.id));
+    const removedEntries = [];
+    st.messages = st.messages.filter((m) => {
+      if (!ids.has(m.id)) return true;
+      removedEntries.push(m);
+      return false;
+    });
+    rememberRemoved(st, removedEntries);
     const removed = before - st.messages.length;
     if (removed) saveChat(st);
     return removed;
@@ -343,6 +374,7 @@ export class ChatStore {
     const st = this.#state(chatKey);
     const removed = st.messages.length;
     if (removed) {
+      rememberRemoved(st, st.messages);
       st.messages = [];
       saveChat(st);
     }
@@ -376,7 +408,9 @@ export class ChatStore {
 
   #trim(st) {
     if (this.maxPerChat > 0 && st.messages.length > this.maxPerChat) {
-      st.messages.splice(0, st.messages.length - this.maxPerChat);
+      const removed = st.messages.splice(0, st.messages.length - this.maxPerChat);
+      rememberRemoved(st, removed);
+      return removed;
     }
   }
 }

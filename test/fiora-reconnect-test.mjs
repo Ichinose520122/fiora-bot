@@ -54,6 +54,19 @@ async function until(condition) {
   assert.ok(condition(), 'condition was not reached');
 }
 
+test('file notices preserve Fiora filenames and legacy names', async (t) => {
+  const { client, wss, events } = await fixture(t);
+  await client.connect();
+  for (const [key, name] of [['filename', 'notes.pdf'], ['name', 'legacy.txt']]) {
+    const event = incoming(key);
+    event.message.type = 'file';
+    event.message.content = JSON.stringify({ [key]: name, size: 12 });
+    [...wss.clients][0].send(JSON.stringify(event));
+  }
+  await until(() => events.length === 2);
+  assert.deepEqual(events.map(event => event.message[0].data.name), ['notes.pdf', 'legacy.txt']);
+});
+
 test('reconnection follows cursor pages and deduplicates live and overlapping events', async (t) => {
   const cursors = [];
   const { client, wss, events } = await fixture(t, true, (req, res) => {

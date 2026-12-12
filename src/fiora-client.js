@@ -452,7 +452,7 @@ export class FioraClient {
       let fileSize = 0;
       try {
         const fileObj = JSON.parse(content);
-        fileName = fileObj.name || fileName;
+        fileName = fileObj.filename || fileObj.name || fileName;
         fileSize = fileObj.size || fileSize;
       } catch {}
       event.raw_message = `[文件: ${fileName}]`;
