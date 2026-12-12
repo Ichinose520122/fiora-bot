@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
@@ -94,6 +97,45 @@ test('an expired cursor records the gap and requests a new starting point', asyn
   assert.deepEqual(cursors, [null, 'start', null]);
   assert.ok(logs.some(message => message.includes('断线缺口')));
   assert.deepEqual(events.map(event => event.message_id), ['before']);
+});
+
+test('a fresh process resumes a saved cursor and does not advance past a failed ingest', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fiora-bot-cursor-'));
+  const checkpoint = path.join(directory, 'cursor.json');
+  const cursors = [];
+  const { client } = await fixture(t, true, (req, res) => {
+    const cursor = new URL(req.url, 'http://localhost').searchParams.get('cursor');
+    cursors.push(cursor);
+    const result = cursor ? { cursor: 'processed', events: [incoming('stored-message')], hasMore: false }
+      : { cursor: 'baseline', events: [], hasMore: false };
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(result));
+  });
+  const savedCursor = () => {
+    try { return JSON.parse(fs.readFileSync(checkpoint, 'utf8')).cursor; } catch { return null; }
+  };
+  client.eventCheckpointFile = checkpoint;
+  await client.connect();
+  await until(() => savedCursor() === 'baseline');
+  await client.close();
+
+  let processingFails = true;
+  const logs = [];
+  const received = [];
+  const restarted = new FioraClient({ url: client.siteUrl, apiKey: 'test', eventCheckpointFile: checkpoint,
+    log: (message) => logs.push(message), onEvent: async event => {
+      if (processingFails) throw new Error('storage unavailable');
+      received.push(event.message_id);
+    } });
+  t.after(async () => { await restarted.close(); fs.unlinkSync(checkpoint); fs.rmdirSync(directory); });
+  await restarted.connect();
+  await until(() => logs.some(message => message.includes('storage unavailable')));
+  assert.equal(savedCursor(), 'baseline');
+  processingFails = false;
+  await restarted.reconnect();
+  await until(() => savedCursor() === 'processed');
+  assert.deepEqual(cursors, [null, 'baseline', 'baseline']);
+  assert.deepEqual(received, ['stored-message']);
 });
 
 test('late events from an old socket do not disconnect or overwrite a new connection', async (t) => {

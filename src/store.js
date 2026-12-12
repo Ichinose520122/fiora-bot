@@ -19,6 +19,7 @@ import path from 'node:path';
 import { DATA_DIR } from './config.js';
 
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
+const RecentIncomingWindow = 10 * 60 * 1000;
 
 function chatFile(chatKey) {
   // chatKey 形如 group:123 / private:456
@@ -47,6 +48,19 @@ export class ChatStore {
   constructor(maxPerChat = 0) {
     this.maxPerChat = Math.max(0, Number(maxPerChat) || 0);
     this.chats = new Map(); // chatKey -> state
+    this.recentIncoming = new WeakMap();
+  }
+
+  hasRecentIncoming(chatKey, messageId) {
+    if (messageId == null) return false;
+    const chat = this.#state(chatKey);
+    const now = Date.now();
+    let seen = this.recentIncoming.get(chat);
+    if (!seen || now - seen.at >= RecentIncomingWindow) {
+      seen = { at: now, ids: new Set(chat.messages.filter(entry => !entry.self && entry.mid != null && entry.ts >= now - RecentIncomingWindow).map(entry => String(entry.mid))) };
+      this.recentIncoming.set(chat, seen);
+    }
+    return seen.ids.has(String(messageId));
   }
 
   setMaxPerChat(cap) {
@@ -104,8 +118,17 @@ export class ChatStore {
       atNames: (Array.isArray(atNames) ? atNames : []).map((n) => String(n ?? '')).filter(Boolean).slice(0, 20)
     };
     st.messages.push(entry);
-    this.#trim(st);
-    saveChat(st);
+    const trimmed = this.maxPerChat > 0 && st.messages.length > this.maxPerChat
+      ? st.messages.splice(0, st.messages.length - this.maxPerChat) : undefined;
+    try {
+      saveChat(st);
+    } catch (error) {
+      st.messages.pop();
+      if (trimmed?.length) st.messages.unshift(...trimmed);
+      st.nextLocalId = entry.id;
+      throw error;
+    }
+    if (entry.mid != null) this.recentIncoming.get(st)?.ids.add(String(entry.mid));
     return entry;
   }
 

@@ -189,7 +189,8 @@ export function createApp({ log = console.log } = {}) {
     ? new FioraClient({
         url: cfg.fiora?.url || process.env.FIORA_URL,
         apiKey: cfg.fiora?.apiKey || process.env.FIORA_BOT_KEY,
-        onEvent: (event) => handleOneBotEvent(event).catch((error) => log('[ingest] 处理事件出错:', error?.message ?? error)),
+        eventCheckpointFile: path.join(DATA_DIR, 'fiora-event-cursor.json'),
+        onEvent: handleOneBotEvent,
         log
       })
     : new OneBotClient({
@@ -257,6 +258,8 @@ export function createApp({ log = console.log } = {}) {
   async function ingestMessage(kind, id, event) {
     const cfgNow = getConfig();
     if (!allowed(kind, id, cfgNow)) return; // 白名单外的聊天完全不记录
+    const chatKey = `${kind}:${id}`;
+    if (event.fiora_recovered && store.hasRecentIncoming(chatKey, event.message_id)) return;
 
     const segments = Array.isArray(event.message) ? event.message : null;
     const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
@@ -331,7 +334,7 @@ export function createApp({ log = console.log } = {}) {
       maybeTriggerCommandMute(id, text, event, atMe);
     }
 
-    const entry = store.appendIncoming(`${kind}:${id}`, {
+    const entry = store.appendIncoming(chatKey, {
       mid: event.message_id,
       ts: event.time ? Math.round(Number(event.time) * 1000) : Date.now(),
       senderId,
@@ -341,9 +344,9 @@ export function createApp({ log = console.log } = {}) {
       atMe,
       atNames
     });
-    emit('chat-update', `${kind}:${id}`);
+    emit('chat-update', chatKey);
     // 逐条触发判定：把刚入库的条目交给编排器（entry 让它能精确标这一条已读）
-    orchestrator.onIncoming(`${kind}:${id}`, entry);
+    orchestrator.onIncoming(chatKey, entry);
 
     // 链接媒体转发（确定性）：刻意不 await —— 百兆级下载/上传不能卡住 ingest 热路径。
     // 内部已把错误全部收口（含 provider 抛错），这里再挂一次 catch 只为防漏网。

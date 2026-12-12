@@ -22,12 +22,13 @@ function getFriendId(userId1, userId2) {
 }
 
 export class FioraClient {
-  constructor({ url, apiKey, onEvent, log = console.log }) {
+  constructor({ url, apiKey, onEvent, eventCheckpointFile, log = console.log }) {
     this.platform = 'fiora';
     this.maxTextLength = 2048; // Fiora 按 String.length 校验文本长度（UTF-16 码元）。
     this.siteUrl = String(url || '').replace(/\/+$/, '');
     this.apiKey = String(apiKey || '').trim();
     this.onEvent = onEvent || (() => {});
+    this.eventCheckpointFile = eventCheckpointFile;
     this.log = log;
 
     this.socket = null;
@@ -59,7 +60,10 @@ export class FioraClient {
   #eventPollTimer;
   #eventPollAbort;
   #eventCursor;
+  #eventScope;
   #recentEvents = new Map();
+  #pendingEvents = new Map();
+  #checkpointWrite = Promise.resolve();
 
   onStatus(fn) {
     this.statusListeners.add(fn);
@@ -116,6 +120,7 @@ export class FioraClient {
     this.socket = null;
     if (socket) { try { socket.close(); } catch {} }
     this.#setStatus(false);
+    await this.#checkpointWrite;
   }
 
   async reconnect() {
@@ -236,7 +241,9 @@ export class FioraClient {
       }
 
       if (data.type === 'message.created') {
-        this.#handleIncomingMessage(data.message);
+        this.#handleIncomingMessage(data.message).catch(error => {
+          this.log(`[Fiora] 处理实时消息失败: ${error.message}`);
+        });
       }
     });
 
@@ -279,14 +286,44 @@ export class FioraClient {
     this.#eventPollAbort = undefined;
   }
 
+  #loadEventCursor() {
+    const scope = crypto.createHash('sha256').update(JSON.stringify([this.siteUrl, this.apiKey, this.selfId])).digest('hex');
+    if (scope === this.#eventScope) return;
+    this.#eventScope = scope;
+    this.#eventCursor = undefined;
+    this.#recentEvents.clear();
+    if (!this.eventCheckpointFile) return;
+    try {
+      const record = JSON.parse(fs.readFileSync(this.eventCheckpointFile, 'utf8'));
+      if (record.scope === scope && typeof record.cursor === 'string' && record.cursor.length <= 1024) {
+        this.#eventCursor = record.cursor;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.log(`[Fiora] 无法读取上次的消息游标: ${error.message}`);
+    }
+  }
+
+  #saveEventCursor() {
+    if (!this.eventCheckpointFile) return;
+    const file = this.eventCheckpointFile;
+    const record = JSON.stringify({ scope: this.#eventScope, cursor: this.#eventCursor || null });
+    this.#checkpointWrite = this.#checkpointWrite.then(async () => {
+      const temporary = `${file}.${process.pid}.tmp`;
+      await fs.promises.writeFile(temporary, record, { mode: 0o600 });
+      await fs.promises.rename(temporary, file);
+    }).catch(error => this.log(`[Fiora] 无法保存消息游标: ${error.message}`));
+  }
+
   #startEventPoll(socket) {
     if (this.#eventPollAbort || this.socket !== socket) return;
+    this.#loadEventCursor();
     const controller = new AbortController();
     this.#eventPollAbort = controller;
     const { signal } = controller;
     const poll = async () => {
       let delay = EventPollInterval;
       let pollAgain = true;
+      const previousCursor = this.#eventCursor;
       try {
         for (let page = 0; page < EventPollPageLimit; page++) {
           const url = new URL('/api/bot/v1/events', this.siteUrl);
@@ -324,7 +361,7 @@ export class FioraClient {
           this.#pruneRecentEvents();
           for (const event of result.events) {
             if (signal.aborted) return;
-            if (event?.type === 'message.created') this.#handleIncomingMessage(event.message);
+            if (event?.type === 'message.created') await this.#handleIncomingMessage(event.message, true);
           }
           if (signal.aborted) return;
           this.#eventCursor = result.cursor;
@@ -333,6 +370,7 @@ export class FioraClient {
       } catch (error) {
         if (!signal.aborted) this.log(`[Fiora] 补收消息失败: ${error.message}`);
       } finally {
+        if (this.#eventPollAbort === controller && this.#eventCursor !== previousCursor) this.#saveEventCursor();
         if (!signal.aborted && pollAgain) {
           this.#eventPollTimer = setTimeout(poll, delay);
           this.#eventPollTimer.unref?.();
@@ -362,15 +400,15 @@ export class FioraClient {
     return `${base}${cleanPath}`;
   }
 
-  #handleIncomingMessage(msg) {
+  async #handleIncomingMessage(msg, recovered = false) {
     if (!msg || !msg.id || !msg.conversationId || msg.deleted) return;
     // Filter out our own messages
     if (msg.user?.id && String(msg.user.id) === String(this.selfId)) return;
     const receivedAt = Date.now();
     this.#pruneRecentEvents(receivedAt);
-    const messageId = String(msg.id);
+    const messageId = `${this.#eventScope}:${msg.id}`;
     if (this.#recentEvents.has(messageId)) return;
-    this.#recentEvents.set(messageId, receivedAt);
+    if (this.#pendingEvents.has(messageId)) return this.#pendingEvents.get(messageId);
 
     const convId = String(msg.conversationId);
     const isGroup = convId.length !== 48 || this.allowedGroupIds.includes(convId);
@@ -385,6 +423,7 @@ export class FioraClient {
       group_id: isGroup ? convId : undefined,
       user_id: senderId,
       message_id: msg.id,
+      ...(recovered ? { fiora_recovered: true } : {}),
       sender: {
         user_id: senderId,
         nickname: senderName,
@@ -444,11 +483,11 @@ export class FioraClient {
       }
     }
 
-    try {
-      this.onEvent(event);
-    } catch (err) {
-      this.log(`[Fiora] 处理接收消息出错: ${err.message}`);
-    }
+    const processing = Promise.resolve().then(() => this.onEvent(event)).then(() => {
+      this.#recentEvents.set(messageId, Date.now());
+    }).finally(() => this.#pendingEvents.delete(messageId));
+    this.#pendingEvents.set(messageId, processing);
+    return processing;
   }
 
   /**
