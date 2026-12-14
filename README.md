@@ -76,19 +76,30 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
 
 ### 与同机 Fiora 使用共享网络
 
-主站使用 `caddy-proxy` 时，可复制网络覆盖文件，使普通 Compose 命令自动加载它：
+默认配置通过站点地址连接 Fiora。仅在需要直连同机的 `fiora:9200` 或 `chat:9200` 时使用共享网络。确认目标服务已加入 `ichinose-proxy`，然后在 Bot 目录执行以下命令。已有 `compose.override.yaml` 时请合并网络设置并保留其他配置。
 
 ```sh
-cp compose.fiora-network.yaml compose.override.yaml
+cp -n compose.fiora-network.yaml compose.override.yaml
 docker compose config --quiet
 docker compose up -d
 ```
 
 实际网络名称可通过 `.env` 的 `FIORA_DOCKER_NETWORK` 修改。该网络须已存在。连接共享网络后，机器人容器可访问 `http://fiora:9200`；当前图片链接仍复用站点地址，使用内部站点地址时还需考虑控制台预览和图片下载的可达性及地址校验。
 
+若旧版 `.env` 已指定 `FIORA_DOCKER_NETWORK`，该值优先于默认网络名。迁移时将其更新为 `ichinose-proxy`，并同步检查本地覆盖文件。使用共享网络时控制台仍仅发布到宿主机回环地址。
+
 ### 迁移便携版数据
 
 先停止原机器人，将原 `data` 目录整体复制到仓库的 `data`，再调整该目录及其内容归属为 `1000:1000`。原有配置、人设、存档、记忆和扩展状态保留；自定义扩展源码分别放入 `plugins` 和 `skills`。避免两个实例使用同一账号同时自动回复。
+
+迁移后若反复出现“实例锁被占用且无法清除”，先确认旧实例已停止，且没有其他实例共用数据目录。检查 `data` 和 `data/fiora-bot.lock` 的归属。若文件由 root 恢复，可在确认目录仅供本项目使用后执行以下步骤。启动时应用会尝试清理失效的锁。
+
+```sh
+docker compose stop fiora-bot
+sudo sh scripts/prepare-docker.sh
+docker compose up -d fiora-bot
+docker compose logs --tail=30 fiora-bot
+```
 
 默认 Compose 不向应用传入站点和模型环境变量，管理界面保存的设置直接生效并持久化到 `data/config.json`。连接参数修改后需要重启机器人。
 

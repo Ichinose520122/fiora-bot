@@ -2,9 +2,9 @@ services:
   fiora-bot:
     networks:
       - default
-      - caddy-proxy
+      - ichinose-proxy
 
 networks:
-  caddy-proxy:
+  ichinose-proxy:
     external: true
-    name: ${FIORA_DOCKER_NETWORK:-caddy-proxy}
+    name: ${FIORA_DOCKER_NETWORK:-ichinose-proxy}
