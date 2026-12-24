@@ -776,3 +776,14 @@ function clampSliderPos(pos) {
   if (!Number.isFinite(n)) return 100;
   return Math.min(100, Math.max(0, n));
 }
+
+// ── 白名单判断（移植自原版 allowed()） ───────────────────────────────────
+export function allowed(kind, id, cfg) {
+  const s = String(id);
+  const denyList = cfg.deny?.[kind] ?? cfg.deny?.[`${kind}s`] ?? [];
+  if (denyList.map(String).includes(s)) return false;
+  const allowList = cfg.allow?.[kind] ?? cfg.allow?.[`${kind}s`] ?? [];
+  if (allowList.length > 0) return allowList.map(String).includes(s);
+  if (cfg.fiora?.enabled || cfg.fiora?.apiKey || process.env.FIORA_BOT_KEY) return true;
+  return cfg.allowAllWhenEmpty === true;
+}

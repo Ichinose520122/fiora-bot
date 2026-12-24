@@ -44,8 +44,8 @@ test('FioraClient connects via WebSocket, initializes identity, receives and sen
     serverWs = ws;
     ws.send(JSON.stringify({
       type: 'ready',
-      user: { id: botId, name: '大肥鱼' },
-      scope: { allowedGroupIds: [groupId], allowPrivate: true }
+      user: { id: botId, name: '大肥鱼', avatar: '/fish.png' },
+      scope: { allowedGroupIds: [groupId], allowPrivate: true, allowProfile: true }
     }));
 
     ws.on('message', (raw) => {
@@ -89,6 +89,9 @@ test('FioraClient connects via WebSocket, initializes identity, receives and sen
   assert.equal(client.selfId, botId);
   assert.equal(client.selfNickname, '大肥鱼');
   assert.deepEqual(client.allowedGroupIds, [groupId]);
+  assert.equal(client.selfInfo.avatar, '/fish.png');
+  assert.equal(client.allowProfile, true);
+  serverWs.send(JSON.stringify({ type: 'pong', allowProfile: false }));
 
   // 1. Simulate incoming text message with @大肥鱼 and emotion #(滑稽)
   serverWs.send(JSON.stringify({
@@ -131,6 +134,7 @@ test('FioraClient connects via WebSocket, initializes identity, receives and sen
 
   await new Promise((resolve) => setTimeout(resolve, 50));
 
+  assert.equal(client.allowProfile, false);
   assert.equal(events.length, 3);
 
   // Check event 0 (text with at)

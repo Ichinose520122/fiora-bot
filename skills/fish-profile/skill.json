@@ -1,0 +1,17 @@
+{
+  "id": "fish-profile",
+  "name": "肥鱼换装",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "category": "utility",
+  "enabledByDefault": false,
+  "description": "允许肥鱼为自己的 Fiora 账号画头像、取新名字。需在 Fiora 管理后台另行授权。",
+  "settings": { "ownerId": "", "allowName": false, "allowAvatar": true, "dailyLimit": 1 },
+  "configSchema": {
+    "ownerId": { "type": "string", "label": "主人的 Fiora UID", "description": "填你自己账号的 8 位数字 UID。" },
+    "allowName": { "type": "boolean", "label": "允许自己改用户名", "description": "改名后仍可用 UID 和密码登录，人设保持不变。" },
+    "allowAvatar": { "type": "boolean", "label": "允许自己画新头像" },
+    "dailyLimit": { "type": "number", "label": "每天最多尝试修改几次", "description": "名字和头像可以一起改，合计一次。" }
+  },
+  "prompt": { "instruction": "你可以根据自己的喜好决定是否换头像或取新名字。个人资料公开可见，别带上主人的个人信息，别冒充别人。只有工具确认成功后才能说已经改好。" }
+}

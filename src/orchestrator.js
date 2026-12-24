@@ -8,7 +8,8 @@
 //
 // 同一会话（群/私聊）同时最多一个运行；运行期间新消息只写 JSON（未读），不叠加触发。
 // 不同会话之间并行，受 maxConcurrentRuns 全局限流。
-import { getConfig, storeConfigForChat, personaForChat } from './config.js';
+import { isGloballyBlocked } from './community.js';
+import { allowed, getConfig, storeConfigForChat, personaForChat } from './config.js';
 import { vendorOfConfig } from './model-prices.js';
 import { randInt } from './util.js';
 import { buildSystemPrompt, buildUserPrompt, resolveContextTier } from './prompt.js';
@@ -765,6 +766,10 @@ export class Orchestrator {
     const searchEnabled = cfg.webSearch?.enabled !== false;
     const toolsCfg = cfg.tools || {};
     const skillContext = {
+      platform: this.onebot.platform,
+      selfNickname: this.onebot.selfNickname,
+      allowProfile: this.onebot.allowProfile,
+      chatUid: kind === 'private' ? this.onebot.privateUid?.(chatId) : undefined,
       chatKey, kind, chatId, chatName,
       model: cfg.api.model,
       provider: cfg.api.provider,
@@ -871,7 +876,9 @@ export class Orchestrator {
     const messages = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: proactive
-        ? `${userPrompt}\n\n【未读信息】（主动机会）群里已经安静了一会儿。你可以主动抛一个自然的话题（像随口说的，不要像播报），也可以判断没必要说话就安静结束。`
+        ? kind === 'private'
+          ? `${userPrompt}\n\n【主动机会】这段私聊暂时没有新消息。想做什么由你决定，也可以安静结束。不要把历史消息当成新请求。`
+          : `${userPrompt}\n\n【未读信息】（主动机会）群里已经安静了一会儿。你可以主动抛一个自然的话题（像随口说的，不要像播报），也可以判断没必要说话就安静结束。`
         : userPrompt }
     ];
 
@@ -910,6 +917,8 @@ export class Orchestrator {
     const openAiTools = toOpenAiTools(toolDefs);
 
     const ctx = {
+      signal: abortSignal,
+      chatUid: skillContext.chatUid,
       chatKey, kind, chatId,
       selfId: this.onebot.selfId,
       selfNickname,
@@ -1368,23 +1377,37 @@ export class Orchestrator {
       if (this.aborted || this.paused || cfg.proactive?.enabled !== true) return;
       if (this.runningChats.size >= Math.max(1, Number(cfg.maxConcurrentRuns) || 2)) return;
       if (Math.random() > (Number(cfg.proactive?.probability) || 0.25)) return;
-      // 挑一个"安静且允许"的群
-      const candidates = this.#proactiveCandidates(cfg);
-      if (!candidates.length) return;
+      // 仅在既有的主动机会里考虑经技能授权的私聊。
+      const candidates = await this.#proactiveCandidates(cfg);
+      if (this.aborted || this.paused || !candidates.length) return;
       const chatKey = candidates[Math.floor(Math.random() * candidates.length)];
       this.wake(chatKey, { proactive: true }).catch((error) => console.error('[orchestrator] proactive 出错:', error));
     };
     this.proactiveTimer = setTimeout(() => { tick().catch(() => {}); }, 15000);
   }
 
-  #proactiveCandidates(cfg) {
+  async #proactiveCandidates(cfg) {
     const idleMs = Math.max(300000, Number(cfg.proactive?.idleThresholdMs) || 1800000);
     const allowGroups = (cfg.allow?.groups ?? []).map(String);
     const out = [];
+    const peers = new Set();
+    if (this.onebot.platform === 'fiora' && this.onebot.connected && this.onebot.allowPrivate) {
+      const ids = skillManager.getCapabilityProviders('chat.private-proactive').map(p => p.fn()).filter(Boolean);
+      if (ids.length) {
+        const conversations = await this.onebot.getConversations().catch(() => []);
+        for (const chat of conversations) {
+          if (chat.type !== 'private') continue;
+          const id = this.onebot.privatePeerId(chat.id);
+          if ((ids.includes(id) || ids.includes(chat.uid)) && allowed('private', id, cfg)
+            && !isGloballyBlocked(id)) peers.add(id);
+        }
+      }
+    }
     for (const chatKey of this.store.listChats()) {
       const [kind, id] = chatKey.split(':');
-      if (kind !== 'group') continue;
-      if (allowGroups.length > 0 ? !allowGroups.includes(id) : !cfg.allowAllWhenEmpty) continue;
+      if (kind === 'group') {
+        if (allowGroups.length > 0 ? !allowGroups.includes(id) : !cfg.allowAllWhenEmpty) continue;
+      } else if (kind !== 'private' || !peers.has(id)) continue;
       const meta = this.store.getChatMeta(chatKey);
       if (meta.unread > 0) continue;
       if (Date.now() - meta.lastTs < idleMs) continue;

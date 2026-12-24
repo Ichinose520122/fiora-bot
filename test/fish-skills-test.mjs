@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { test, after } from 'node:test';
+import nodemailer from 'nodemailer';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-skills-'));
+process.env.QQ_AGENT_DATA_DIR = dir;
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const { loadPlugins } = await import('../src/plugin-loader.js');
+const { DEFAULT_CONFIG, setRuntimeConfig } = await import('../src/config.js');
+const { skillManager } = await import('../src/skills/manager.js');
+const { getTool, getToolAvailability } = await import('../src/tool-registry.js');
+const { createRoutes } = await import('../src/routes.js');
+const { FioraClient } = await import('../src/fiora-client.js');
+const { paint } = await import('../src/fish-art.js');
+const ownerId = 'a'.repeat(24);
+const onebot = new FioraClient({ url: 'https://chat.example.test/', apiKey: 'test-key' });
+Object.assign(onebot, { connected: true, selfId: 'b'.repeat(24), allowPrivate: true, allowProfile: true });
+const context = (id = ownerId) => ({
+  kind: 'private', chatKey: 'private:' + id, chatId: id, platform: 'fiora',
+  onebot, session: { id: 'run1', sent: [] }
+});
+const cfg = structuredClone(DEFAULT_CONFIG);
+cfg.fiora = { enabled: true };
+cfg.skills = {
+  'whale-journal': { enabled: true, ownerId },
+  'fish-mail': { enabled: true, ownerId, smtpUser: 'bot@example.test', smtpPassword: 'fake-pass', recipient: 'me@example.test', dailyLimit: 1 },
+  'fish-profile': { enabled: true, ownerId }
+};
+setRuntimeConfig(cfg);
+await loadPlugins({ roots: { plugins: path.join(dir, 'empty') }, log() {} });
+const draw = 'whale-journal__draw_image';
+const write = 'whale-journal__journal_write';
+const read = 'whale-journal__journal_read';
+const mail = 'fish-mail__send_email';
+const change = 'fish-profile__update_profile';
+const svg = '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="25" fill="#111"/></svg>';
+const draft = async ctx => {
+  const result = await getTool(draw).execute(ctx, { svg, delivery: 'draft' });
+  assert.equal(result.isError, false, result.content);
+  return result.content.split('imageId=')[1];
+};
+
+test('registered tools and prompts are exclusive to the configured Fiora private chat', async () => {
+  for (const id of [draw, write, read, mail, change]) {
+    const enabled = runtimeContext => getToolAvailability(id, { skills: skillManager, runtimeContext }).enabled;
+    assert.ok(getTool(id), id);
+    assert.ok(enabled(context()), id);
+    for (const ctx of [context('c'.repeat(24)), { ...context(), kind: 'group' }, { ...context(), platform: 'onebot' }]) {
+      assert.equal(enabled(ctx), false);
+      assert.equal((await getTool(id).execute(ctx, {})).isError, true);
+      assert.ok(!skillManager.getPromptSections(ctx).some(p => p.skillId === getTool(id).skillId));
+    }
+  }
+  assert.equal(skillManager.settingsView('fish-mail').smtpPassword, '******');
+  assert.equal(skillManager.getCapabilityProviders('chat.private-proactive')[0].fn(), null);
+  cfg.skills['whale-journal'].allowProactive = true;
+  assert.equal(skillManager.getCapabilityProviders('chat.private-proactive')[0].fn(), ownerId);
+  cfg.skills['whale-journal'].enabled = false;
+  assert.equal((await getTool(draw).execute(context(), { svg, delivery: 'draft' })).isError, true);
+  cfg.skills['whale-journal'].enabled = true;
+});
+
+test('restrict drawing language and send actual PNG only for chat delivery', async () => {
+  for (const input of ['<svg/>', '<svg><script/></svg>', '<svg><image href="file:///tmp/foo"/></svg>',
+    '<svg><circle r="10" fill="url(http://a)"/></svg>', '<!DOCTYPE svg>' + svg, svg.repeat(2),
+    '<svg><path d="M0 0" onload="alert(1)"/></svg>', '<svg><rect width="1" height="1" opacity="0"/></svg>']) {
+    await assert.rejects(() => paint(input));
+  }
+  const ctx = context();
+  const calls = [];
+  ctx.sender = { sendImage: (...args) => calls.push(args) };
+  await draft(ctx);
+  assert.equal(calls.length, 0);
+  assert.equal((await getTool(draw).execute(ctx, { svg, delivery: 'chat' })).isError, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], ctx.chatKey);
+  assert.match(calls[0][1].dataUrl, /^data:image\/png;base64,iVBOR/);
+  assert.equal(ctx.session.sent.length, 1);
+});
+
+test('journal persists anchored drawings across reload, scopes access and supports lookup', async () => {
+  const ctx = context();
+  const old = await draft(ctx);
+  const imageId = await draft(ctx);
+  const entry = { text: '今天见到晚霞。<b>好看</b>', mood: '开心', imageId, anchor: '晚霞。' };
+  assert.equal((await getTool(write).execute(ctx, { ...entry, imageId: old })).isError, true);
+  assert.equal((await getTool(write).execute(ctx, { ...entry, anchor: '不存在' })).isError, true);
+  assert.equal((await getTool(write).execute(ctx, entry)).isError, false);
+  await loadPlugins({ roots: { plugins: path.join(dir, 'empty') }, log() {} });
+  const page = bot => createRoutes({ onebot: bot }).find(r => r.pattern === '/api/whale-journal').handler({
+    res: { setHeader() {} }, url: new URL('http://localhost/'), json: (_, status, body) => ({ status, ...body })
+  });
+  const result = await page(onebot);
+  assert.equal(result.total, 1);
+  assert.equal(result.entry.anchor, entry.anchor);
+  assert.match(result.image, /^iVBOR/);
+  assert.equal((await page({ ...onebot, selfId: 'other' })).total, 0);
+  const { content } = await getTool(read).execute(ctx, { keyword: '晚霞', date: result.entry.date });
+  assert.equal(JSON.parse(content)[0].text, entry.text);
+  assert.ok(!content.includes('iVBOR'));
+  cfg.skills['whale-journal'].enabled = false;
+  assert.equal((await page(onebot)).status, 404);
+  cfg.skills['whale-journal'].enabled = true;
+});
+
+test('SMTP fixes envelope, sends only rendered attachments, and prevents repeated delivery', async t => {
+  const ctx = context();
+  const imageId = await draft(ctx);
+  const body = { subject: '一封信', body: '见信好', imageId };
+  const send = args => getTool(mail).execute(ctx, args);
+  const stream = nodemailer.createTransport({ streamTransport: true, buffer: true });
+  let sent, transport;
+  const mock = t.mock.method(nodemailer, 'createTransport', opts => {
+    transport = opts;
+    return { sendMail: async msg => {
+      sent = await stream.sendMail(msg);
+      return { accepted: sent.envelope.to };
+    } };
+  });
+  for (const patch of [{ to: 'stranger@example.test' }, { subject: 'hi\r\nBcc: someone' }, { imageId: '/etc/passwd' }]) {
+    assert.equal((await send({ ...body, ...patch })).isError, true);
+  }
+  assert.equal(mock.mock.callCount(), 0);
+  assert.equal((await send(body)).isError, false);
+  assert.equal(transport.host, 'smtp.qiye.aliyun.com');
+  assert.ok(transport.secure && transport.tls.rejectUnauthorized && transport.disableFileAccess && transport.disableUrlAccess);
+  assert.deepEqual(sent.envelope, { from: 'bot@example.test', to: ['me@example.test'] });
+  assert.match(sent.message.toString(), /image\/png/);
+  assert.ok(!sent.message.toString().includes('fake-pass'));
+  assert.equal((await send(body)).isError, true);
+  ctx.session.id = 'run2';
+  assert.equal((await send(body)).isError, true);
+  assert.equal(mock.mock.callCount(), 1);
+});
+
+test('profile requires host and local permission and updates only the current identity', async t => {
+  const ctx = context();
+  const update = args => getTool(change).execute(ctx, args);
+  let request;
+  const mock = t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    request = { url, opts };
+    return Response.json({ user: { id: onebot.selfId, name: '小鲸', avatar: '/mine.png' } });
+  });
+  onebot.allowProfile = false;
+  assert.equal((await update({ avatarSvg: svg })).isError, true);
+  onebot.allowProfile = true;
+  assert.equal((await update({ name: '小鲸' })).isError, true);
+  cfg.skills['fish-profile'].allowName = true;
+  assert.equal((await update({ userId: ownerId, name: '小鲸' })).isError, true);
+  assert.equal(mock.mock.callCount(), 0);
+  assert.equal((await update({ name: '小鲸', avatarSvg: svg })).isError, false);
+  assert.equal(request.url, 'https://chat.example.test/api/bot/v1/profile');
+  assert.equal(request.opts.headers.Authorization, 'Bearer test-key');
+  assert.equal(request.opts.redirect, 'error');
+  const data = JSON.parse(request.opts.body);
+  assert.deepEqual(Object.keys(data), ['name', 'avatarPng']);
+  assert.equal(data.name, '小鲸');
+  assert.match(data.avatarPng, /^iVBOR/);
+  assert.equal(onebot.selfInfo.avatar, '/mine.png');
+  assert.equal(onebot.selfNickname, '小鲸');
+  assert.equal((await update({ name: '小鲸鱼' })).isError, true);
+  assert.equal(mock.mock.callCount(), 1);
+});
+
+test('idle wake only considers an opted-in, allowed, current Fiora friend', async t => {
+  const { Orchestrator } = await import('../src/orchestrator.js');
+  const chatKey = 'private:' + ownerId;
+  const store = {
+    listChats: () => [chatKey, 'private:' + 'c'.repeat(24)],
+    getChatMeta: () => ({ unread: 0, lastTs: Date.now() - 86400000 })
+  };
+  const orch = new Orchestrator({ onebot, store });
+  const wake = t.mock.method(orch, 'wake', async () => {});
+  const friends = t.mock.method(onebot, 'getConversations', async () => []);
+  const saved = cfg.proactive;
+  cfg.proactive = { enabled: true, probability: 1 };
+  t.after(() => { orch.stopProactiveLoop(); cfg.proactive = saved; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  async function tick() {
+    orch.startProactiveLoop();
+    t.mock.timers.tick(15000);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await tick();
+  assert.equal(wake.mock.callCount(), 0);
+  friends.mock.mockImplementation(async () => [{ type: 'private', id: ownerId + onebot.selfId }]);
+  cfg.skills['whale-journal'].allowProactive = false;
+  await tick();
+  assert.equal(wake.mock.callCount(), 0);
+  cfg.skills['whale-journal'].allowProactive = true;
+  cfg.deny.private = [ownerId];
+  await tick();
+  assert.equal(wake.mock.callCount(), 0);
+  cfg.deny.private = [];
+  await tick();
+  assert.equal(wake.mock.callCount(), 1);
+  assert.deepEqual(wake.mock.calls[0].arguments, [chatKey, { proactive: true }]);
+});
+
+test('journal dialog renders text safely, positions the illustration and navigates without toggling the skill', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<div id="skills-page"></div>', { runScripts: 'outside-only' });
+  const w = dom.window;
+  try {
+    w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    w.state = { skills: [skillManager.status('whale-journal')] };
+    w.$ = sel => w.document.querySelector(sel);
+    w.esc = String;
+    w.api = async path => {
+      const index = Number(path.split('=')[1]);
+      return { total: 2, index, image: 'iVBOR', entry: { date: '2026-01-01', text: '晚霞。<b>' + index + '</b>', anchor: '晚霞。' } };
+    };
+    w.eval(fs.readFileSync(new URL('../ui/app/06-settings-render.js', import.meta.url), 'utf8') + '\nrenderSkillsPage();');
+    w.$('.journal-open').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(w.$('dialog img').previousSibling.textContent, '晚霞。');
+    assert.equal(w.$('dialog b'), null);
+    assert.equal(w.$('dialog img').nextSibling.textContent, '<b>0</b>');
+    w.$('dialog footer button').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(w.$('dialog img').nextSibling.textContent, '<b>1</b>');
+    assert.equal(w.$('dialog footer button').disabled, true);
+  } finally { w.close(); }
+});
+
+test('short UID is resolved from the private peer and cannot be spoofed by a numeric username', async t => {
+  const id = '12345678';
+  const journal = cfg.skills['whale-journal'];
+  journal.ownerId = id;
+  const stranger = 'c'.repeat(24);
+  onebot.conversationCache = [
+    { type: 'private', id: ownerId + onebot.selfId, uid: id, name: '主人' },
+    { type: 'private', id: onebot.selfId + stranger, uid: '87654321', name: id }
+  ];
+  onebot.conversationCacheAt = Date.now();
+  t.after(() => { journal.ownerId = ownerId; onebot.conversationCache = null; });
+  const ctx = { ...context(), chatUid: onebot.privateUid(ownerId) };
+  assert.equal((await getTool(read).execute(ctx, {})).isError, false);
+  assert.equal((await getTool(read).execute(context(), {})).isError, true);
+  assert.equal((await getTool(read).execute({ ...context(stranger), chatUid: onebot.privateUid(stranger) }, {})).isError, true);
+  const page = skillManager.getCapabilityProviders('journal.page')[0];
+  assert.equal((await page.fn({ onebot, offset: 0 })).total, 1);
+});

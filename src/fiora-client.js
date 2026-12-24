@@ -40,6 +40,7 @@ export class FioraClient {
     this.selfInfo = null;
     this.allowedGroupIds = [];
     this.allowPrivate = false;
+    this.allowProfile = false;
     this.conversationCache = null;
     this.conversationCacheAt = 0;
     this.conversationRequest = null;
@@ -194,7 +195,8 @@ export class FioraClient {
       if (data.type === 'ready') {
         this.selfId = data.user?.id || '';
         this.selfNickname = data.user?.name || '大肥鱼';
-        this.selfInfo = { user_id: this.selfId, nickname: this.selfNickname };
+        this.selfInfo = { user_id: this.selfId, nickname: this.selfNickname, avatar: data.user?.avatar || '' };
+        this.allowProfile = !!data.scope?.allowProfile;
         this.allowedGroupIds = data.scope?.allowedGroupIds || [];
         this.allowPrivate = !!data.scope?.allowPrivate;
         this.conversationCache = null;
@@ -205,6 +207,8 @@ export class FioraClient {
       }
 
       if (data.type === 'pong') {
+        if (typeof data.allowProfile === 'boolean') this.allowProfile = data.allowProfile;
+        if (typeof data.allowPrivate === 'boolean') this.allowPrivate = data.allowPrivate;
         return;
       }
 
@@ -701,6 +705,24 @@ export class FioraClient {
     return { group_id: String(groupId), group_name: await this.getChatName('group', groupId) };
   }
 
+  async updateProfile({ name, avatarPng }) {
+    if (!this.connected || !this.selfId || !this.allowProfile) throw new Error('没有资料修改权限');
+    const selfId = this.selfId;
+    const res = await fetch(`${this.siteUrl}/api/bot/v1/profile`, {
+      method: 'POST', redirect: 'error',
+      headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ name, avatarPng })
+    });
+    if (!res.ok) throw Object.assign(new Error('Fiora 更新资料失败'), { status: res.status });
+    const { user } = await res.json();
+    if (user?.id !== selfId || this.selfId !== selfId || !user.name) throw new Error('Fiora 身份不一致');
+    this.selfNickname = user.name;
+    this.selfInfo = { user_id: selfId, nickname: user.name, avatar: user.avatar || '' };
+    this.conversationCache = null;
+    return user;
+  }
+
   async getConversations() {
     if (this.conversationCache && Date.now() - this.conversationCacheAt < 30000) {
       return this.conversationCache;
@@ -729,6 +751,12 @@ export class FioraClient {
       if (id.endsWith(this.selfId)) return id.slice(0, -this.selfId.length);
     }
     return id;
+  }
+
+  // 只信任服务端双向好友列表中的 UID，不能从用户名或消息正文推断。
+  privateUid(peerId) {
+    if (!this.conversationCache || Date.now() - this.conversationCacheAt >= 30000) return '';
+    return this.conversationCache.find(c => c.type === 'private' && this.privatePeerId(c.id) === peerId)?.uid || '';
   }
 
   async getChatName(kind, id) {

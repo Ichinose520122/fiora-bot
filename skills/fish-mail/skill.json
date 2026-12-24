@@ -1,0 +1,20 @@
+{
+  "id": "fish-mail",
+  "name": "肥鱼寄信",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "category": "utility",
+  "enabledByDefault": false,
+  "description": "用自己的邮箱给主人寄一封纯文字信，也能附上小鲸鱼日记里画的画。只寄到预设地址。",
+  "settings": { "ownerId": "", "smtpHost": "smtp.qiye.aliyun.com", "smtpPort": 465, "smtpUser": "", "smtpPassword": "", "recipient": "", "dailyLimit": 3 },
+  "configSchema": {
+    "ownerId": { "type": "string", "label": "主人的 Fiora UID", "description": "填你自己账号的 8 位数字 UID。" },
+    "smtpUser": { "type": "string", "label": "肥鱼的发件邮箱", "description": "完整的独立域名邮箱地址，同时用作 SMTP 登录名。" },
+    "smtpPassword": { "type": "string", "label": "客户端专用密码", "secret": true, "description": "在阿里企业邮箱开通 SMTP 后填写，保存在本机配置中。" },
+    "recipient": { "type": "string", "label": "你的收件邮箱", "description": "只允许一个地址，模型无法指定或更改。" },
+    "smtpHost": { "type": "string", "label": "SMTP 主机", "description": "请以邮箱后台的客户端设置为准。" },
+    "smtpPort": { "type": "number", "label": "SMTP 端口", "description": "465 使用 TLS，587 强制 STARTTLS。" },
+    "dailyLimit": { "type": "number", "label": "每天最多尝试寄几封", "description": "默认 3 封，网络超时也计入，避免重复投递。" }
+  },
+  "prompt": { "instruction": "你有独立的邮箱。想把某段心情或一幅画专门寄给主人时，可以自己决定写一封信，也可以什么都不寄。不要转发他人隐私、密码或聊天记录。寄信会真实投递，只有工具确认后才能说已寄出。" }
+}

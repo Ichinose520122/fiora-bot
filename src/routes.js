@@ -82,6 +82,17 @@ export function createRoutes(deps) {
   };
 
   return [
+    {
+      method: 'GET', pattern: '/api/whale-journal',
+      handler: async ({ res, json, url }) => {
+        const page = skillManager.getCapabilityProviders('journal.page')[0];
+        if (!page || onebot.platform !== 'fiora' || !onebot.selfId) {
+          return json(res, 404, { error: '请连接 Fiora 并启用小鲸鱼日记' });
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        return json(res, 200, await page.fn({ onebot, offset: url.searchParams.get('offset') }));
+      }
+    },
     // ── 状态 / 数据目录 / 重置 ─────────────────────────────────────────
     {
       method: 'GET', pattern: '/api/status',
