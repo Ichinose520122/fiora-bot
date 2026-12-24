@@ -42,7 +42,8 @@ export const MULTI_PROVIDER_CAPABILITIES = new Set([
   'llm.usage',
   'llm.retry-advisor',
   'tool.guard',
-  'media.download'
+  'media.download',
+  'chat.private-command'
 ]);
 
 export class SkillManager {

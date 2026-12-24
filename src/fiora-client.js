@@ -419,6 +419,7 @@ export class FioraClient {
 
     const event = {
       post_type: 'message',
+      fiora_message_type: msgType,
       message_type: isGroup ? 'group' : 'private',
       group_id: isGroup ? convId : undefined,
       user_id: senderId,

@@ -209,6 +209,23 @@ export function createApp({ log = console.log } = {}) {
   const reminders = new ReminderStore();
   const videoReader = new VideoReader(onebot);
   const orchestrator = new Orchestrator({ store, memory, stickers, sender, sessions, onebot, emit, reminders, videoReader });
+  let pluginTimer;
+
+  // 插件发起的私聊也必须服从当前连接授权、名单和暂停状态。
+  function privateChat(userId) {
+    if (!isFiora || !/^[a-f0-9]{24}$/i.test(userId) || userId === onebot.selfId) return null;
+    const chatKey = `private:${userId}`;
+    const canSend = () => onebot.connected && onebot.allowPrivate && !orchestrator.paused
+      && !orchestrator.aborted && allowed('private', userId, getConfig()) && !isGloballyBlocked(userId);
+    if (!canSend()) return null;
+    return {
+      userId, chatKey, canSend,
+      recent: (limit) => store.recent(chatKey, { limit }),
+      impressions: () => memory.getMember(chatKey, userId).impressions,
+      sendText: (text) => sender.sendTextBatch(chatKey, [text]),
+      sendImage: (dataUrl) => sender.sendImage(chatKey, { dataUrl })
+    };
+  }
 
   // 远程价格表固定为官网公开地址；不从用户配置读取，避免被页面/配置篡改。
   initPriceFeed(FIXED_PRICE_FEED_URL);
@@ -272,6 +289,25 @@ export function createApp({ log = console.log } = {}) {
       const globalBlocked = isGloballyBlocked(senderId);
       if (globalBlocked) return;
       if (kind === 'group' && (cfgNow.blocklist?.[id] || []).map(String).includes(senderId)) return;
+    }
+    // 仅从网关原始私聊文本匹配命令，不解析引用、代码块或模型生成的文字。
+    // 同步认领并先落盘去重，耗时任务在后台运行，不阻塞网关游标。
+    if (isFiora && kind === 'private' && event.fiora_message_type === 'text' && senderId === id) {
+      for (const { skillId, fn } of skillManager.getCapabilityProviders('chat.private-command')) {
+        let command;
+        try { command = fn({ userId: id, text: event.raw_message }); }
+        catch (error) { skillManager.recordError(skillId, error); continue; }
+        if (!command) continue;
+        store.appendIncoming(chatKey, {
+          mid: event.message_id, ts: event.time * 1000, senderId, senderName,
+          text: command.label, read: true
+        });
+        emit('chat-update', chatKey);
+        const chat = privateChat(id);
+        if (chat) Promise.resolve().then(() => command.run(chat))
+          .catch((error) => skillManager.recordError(skillId, error));
+        return;
+      }
     }
     const media = segments ? extractMediaFromSegments(segments) : [];
 
@@ -961,6 +997,13 @@ export function createApp({ log = console.log } = {}) {
     await skillsReady;
     await onebot.connect();
 
+    if (isFiora) {
+      pluginTimer = setInterval(() => {
+        void skillManager.runHook('private-minute', { privateChat });
+      }, 60_000);
+      pluginTimer.unref();
+    }
+
     if (getConfig().proactive?.enabled) orchestrator.startProactiveLoop();
     orchestrator.startReminderLoop();   // 提醒（闹钟）调度：到点往群里发提醒
     log(`控制台已就绪：http://127.0.0.1:${port}`);
@@ -1005,6 +1048,7 @@ export function createApp({ log = console.log } = {}) {
   }
 
   async function stop() {
+    clearInterval(pluginTimer);
     // 先停掉热重载 watcher：否则 stop() 之后文件变动仍会触发重载 + 广播
     try { pluginWatcher?.close?.(); } catch { /* ignore */ }
     pluginWatcher = null;

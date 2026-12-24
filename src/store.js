@@ -115,7 +115,7 @@ export class ChatStore {
   }
 
   /** 追加一条收到的消息（未读）。返回写入的条目。 */
-  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, media = [], isPoke = false, atMe = null, atNames = [] }) {
+  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, media = [], isPoke = false, atMe = null, atNames = [], read = false }) {
     const st = this.#state(chatKey);
     const entry = {
       id: st.nextLocalId++,
@@ -125,7 +125,7 @@ export class ChatStore {
       senderName: String(senderName ?? ''),
       text: String(text ?? ''),
       self: false,
-      read: false,
+      read,
       reply: reply || null,
       media: Array.isArray(media) ? media : [],
       // 拍一拍事件：可作触发批（resolveContextTier 按 1 档响应），但不进【已读信息】
