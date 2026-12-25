@@ -4,7 +4,7 @@ import { DATA_DIR } from '../../src/config.js';
 import { todayKey } from '../../src/util.js';
 import { artHint, paint } from '../../src/fish-art.js';
 import {
-  drawing, fail, field, fishScope, keepDrawing, owner, params, personalAccess, privateTool, success
+  drawing, fail, field, fishScope, fishSpace, groupBinding, keepDrawing, owner, params, personalAccess, privateTool, success
 } from '../../src/fish-tools.js';
 
 let api;
@@ -28,10 +28,13 @@ async function readEntry(dir, file) {
 }
 
 export const providers = {
-  'chat.private-proactive': () => api.config().allowProactive === true ? owner(api.config()) : null,
+  'chat.private-proactive': () => !api.config().groupId && api.config().allowProactive === true ? owner(api.config()) : null,
   async 'journal.page'({ onebot, offset }) {
     let id = owner(api.config());
-    if (id.length === 8) {
+    const binding = groupBinding(api.config());
+    if (binding) {
+      id = 'group:' + binding.group + ':' + binding.id;
+    } else if (id.length === 8) {
       const chats = await onebot.getConversations();
       const peer = chats.find(c => c.type === 'private' && c.uid === id);
       if (!peer) return { error: '请检查主人 UID、Fiora 版本和双向好友关系。' };
@@ -53,7 +56,7 @@ export function setup(host) {
     description: artHint + ' 返回 imageId，最近一张有效 10 分钟，可写日记、寄信或换头像。',
     parameters: params({
       svg: field('完整 SVG 源码', 12000),
-      delivery: { ...field('chat 直接发到私聊，draft 只生成草稿'), enum: ['chat', 'draft'] }
+      delivery: { ...field('chat 发到当前会话，draft 只生成草稿'), enum: ['chat', 'draft'] }
     }, ['svg', 'delivery']),
     async execute(ctx, { svg, delivery }) {
       let png;
@@ -66,7 +69,7 @@ export function setup(host) {
         } catch { return fail('未能确认发图结果，草稿 imageId=' + imageId); }
         ctx.session.sent.push({ type: 'image', text: '[小鲸鱼的画]' });
       }
-      return success((delivery === 'chat' ? '已发到私聊' : '已画好草稿') + '，imageId=' + imageId);
+      return success((delivery === 'chat' ? '已发到当前会话' : '已画好草稿') + '，imageId=' + imageId);
     }
   });
 
@@ -82,7 +85,7 @@ export function setup(host) {
       const png = drawing(ctx, imageId);
       if (imageId && !png) return fail('这幅画已失效，请重新画。');
       if (anchor && (!png || !text.includes(anchor))) return fail('插画锚点必须是正文原话，且须附画。');
-      const dir = directory(ctx.onebot, ctx.chatId);
+      const dir = directory(ctx.onebot, fishSpace(ctx));
       const time = Date.now();
       const date = todayKey(time);
       const file = path.join(dir, date + '-' + time);
@@ -98,16 +101,16 @@ export function setup(host) {
 
   privateTool(api, 'whale-journal', {
     id: 'journal_read', name: '翻日记',
-    description: '回顾最近三篇匹配的日记，可按日期或关键词查找。可查最近 200 篇或指定日期。',
+    description: '按日期或关键词查最近三篇匹配日记。群聊仅返回匹配日期，主人在控制台翻阅全文。',
     parameters: params({ date: field('可选，YYYY-MM-DD', 10), keyword: field('可选，心情或正文中的词') }),
     async execute(ctx, { date, keyword }) {
       if (date && !/^\d{4}-\d\d-\d\d$/.test(date)) return fail('请使用 YYYY-MM-DD 日期。');
-      const dir = directory(ctx.onebot, ctx.chatId);
+      const dir = directory(ctx.onebot, fishSpace(ctx));
       const found = [];
       for (const file of (await entries(dir, date)).slice(0, 200)) {
         const item = await readEntry(dir, file);
         if (keyword && !item.text.includes(keyword) && !item.mood.includes(keyword)) continue;
-        found.push(item);
+        found.push(ctx.kind === 'group' ? { date: item.date, picture: item.picture } : item);
         if (found.length === 3) break;
       }
       return success(found.length ? JSON.stringify(found) : '没有找到对应的日记。');

@@ -1,14 +1,16 @@
 {
   "id": "fish-profile",
   "name": "肥鱼换装",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "apiVersion": 1,
   "category": "utility",
   "enabledByDefault": false,
   "description": "允许肥鱼为自己的 Fiora 账号画头像、取新名字。需在 Fiora 管理后台另行授权。",
-  "settings": { "ownerId": "", "allowName": false, "allowAvatar": true, "dailyLimit": 1 },
+  "settings": { "ownerId": "", "groupId": "", "allowAutonomous": false, "allowName": false, "allowAvatar": true, "dailyLimit": 1 },
   "configSchema": {
-    "ownerId": { "type": "string", "label": "主人的 Fiora UID", "description": "填你自己账号的 8 位数字 UID。" },
+    "ownerId": { "type": "string", "label": "主人账号", "description": "私聊可填 8 位 UID。群聊请填主人识别插件中唯一的 24 位 Fiora 用户 ID。" },
+    "allowAutonomous": { "type": "boolean", "label": "允许小鱼自主换装", "description": "授权群空闲时，允许小鱼在全局主动聊天机会中自行决定。不会读取群消息，与手动调用共用限额。" },
+    "groupId": { "type": "string", "label": "主人专属群 ID", "description": "留空使用私聊。填写 24 位群 ID 后，只有该群主人本人可以直接 @ 机器人调用。" },
     "allowName": { "type": "boolean", "label": "允许自己改用户名", "description": "改名后仍可用 UID 和密码登录，人设保持不变。" },
     "allowAvatar": { "type": "boolean", "label": "允许自己画新头像" },
     "dailyLimit": { "type": "number", "label": "每天最多尝试修改几次", "description": "名字和头像可以一起改，合计一次。" }
