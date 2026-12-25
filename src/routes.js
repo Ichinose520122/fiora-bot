@@ -26,6 +26,7 @@ import {
 import { scanModelsVision, visionResults, modelImageVerdict } from './vision-scan.js';
 import { builtinVisionResults } from './model-vision-docs.js';
 import { todayKey } from './util.js';
+import { usageResetAt, setUsageResetAt } from './usage-reset.js';
 import { logger } from './logger.js';
 import { skillManager } from './skills/manager.js';
 import { getSkillConfig, setSkillConfig, setSkillEnabled, listConfiguredSkillIds } from './skills/config.js';
@@ -98,7 +99,7 @@ export function createRoutes(deps) {
       method: 'GET', pattern: '/api/status',
       handler: async ({ res, json }) => {
         const dayKey = todayKey();
-        const usage = sessions.todayUsage(dayKey);
+        const usage = sessions.todayUsage(dayKey, usageResetAt());
         const cfgNow = getConfig();
         const cost = estimateCost(usage, { model: cfgNow.api?.model });
         const onebotDiagnosis = onebot.connected ? ''
@@ -185,12 +186,29 @@ export function createRoutes(deps) {
 
     // ── 成本看板 ─────────────────────────────────────────────────────
     {
+      method: 'POST', pattern: '/api/usage/reset',
+      handler: async ({ req, res, json }) => {
+        const body = await bodyOf(req);
+        if (!['reset', 'restore'].includes(body?.action)) {
+          return json(res, 400, { error: '请选择重置统计或恢复历史统计' });
+        }
+        const previous = usageResetAt();
+        if (body.previous !== previous) {
+          return json(res, 409, { error: '统计起点已更改，请刷新后重试' });
+        }
+        const resetAt = body.action === 'reset' ? Date.now() : 0;
+        setUsageResetAt(resetAt);
+        return json(res, 200, { ok: true, resetAt });
+      }
+    },
+    {
       method: 'GET', pattern: '/api/usage/stats',
       handler: async ({ res, json, url }) => {
         try {
           const raw = String(url.searchParams.get('range') || url.searchParams.get('days') || '7');
-          const stats = await buildUsageStats({ range: raw });
-          return json(res, 200, { ok: true, range: raw, ...stats });
+          const resetAt = usageResetAt();
+          const stats = await buildUsageStats({ range: raw, resetAt });
+          return json(res, 200, { ok: true, range: raw, ...stats, resetAt });
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });
         }
@@ -204,7 +222,7 @@ export function createRoutes(deps) {
           const dim = String(url.searchParams.get('dim') || '');
           const key = String(url.searchParams.get('key') || '');
           const by = String(url.searchParams.get('by') || '');
-          const r = await buildUsageBreakdown({ range: raw, dim, key, by });
+          const r = await buildUsageBreakdown({ range: raw, dim, key, by, resetAt: usageResetAt() });
           return json(res, 200, { ok: true, ...r });
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });

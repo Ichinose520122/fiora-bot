@@ -4,6 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './config.js';
+import { usageResetAt } from './usage-reset.js';
+
+function addUsage(totals, s) {
+  for (const key of ['promptTokens', 'completionTokens', 'totalTokens', 'cachedTokens']) {
+    totals[key] = (totals[key] || 0) + (Number(s.usage[key]) || 0);
+  }
+  totals.runs = (totals.runs || 0) + 1;
+  totals.webSearchCount = (totals.webSearchCount || 0) + (Number(s.webSearchCount) || 0);
+}
 
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
 // 索引缓存：启动加速的关键。没有它时 #loadIndex 要逐个 readFileSync+JSON.parse
@@ -443,7 +452,7 @@ export class SessionRegistry {
   }
 
   /** 今日 token 统计（含运行中的）。 */
-  todayUsage(dayKey) {
+  todayUsage(dayKey, resetAt = 0) {
     let promptTokens = 0;
     let completionTokens = 0;
     let totalTokens = 0;
@@ -452,7 +461,8 @@ export class SessionRegistry {
     let webSearchCount = 0;
     // 结束的会话记在汇总文件里
     try {
-      const data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
+      let data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
+      if (resetAt) data = data.afterReset?.resetAt === resetAt ? data.afterReset : null;
       if (data?.dayKey === dayKey) {
         promptTokens = data.promptTokens || 0;
         completionTokens = data.completionTokens || 0;
@@ -464,6 +474,7 @@ export class SessionRegistry {
     } catch { /* 无记录 */ }
     // 加上运行中的
     for (const s of this.current.values()) {
+      if (resetAt && s.startedAt <= resetAt) continue;
       promptTokens += s.usage.promptTokens;
       completionTokens += s.usage.completionTokens;
       totalTokens += s.usage.totalTokens;
@@ -484,12 +495,13 @@ export class SessionRegistry {
       const parsed = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
       if (parsed?.dayKey === dayKey) data = parsed;
     } catch { /* 新的一天 */ }
-    data.promptTokens += s.usage.promptTokens;
-    data.completionTokens += s.usage.completionTokens;
-    data.totalTokens += s.usage.totalTokens;
-    data.cachedTokens = (data.cachedTokens || 0) + (Number(s.usage.cachedTokens) || 0);
-    data.runs += 1;
-    data.webSearchCount = (data.webSearchCount || 0) + (Number(s.webSearchCount) || 0);
+    addUsage(data, s);
+    // Keep the unfiltered total available even when the console has a reset time.
+    const resetAt = usageResetAt();
+    if (resetAt && s.startedAt > resetAt) {
+      if (data.afterReset?.resetAt !== resetAt) data.afterReset = { resetAt, dayKey };
+      addUsage(data.afterReset, s);
+    }
     const tmp = path.join(DATA_DIR, 'usage-today.json.tmp');
     fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
     fs.renameSync(tmp, path.join(DATA_DIR, 'usage-today.json'));

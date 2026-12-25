@@ -416,7 +416,12 @@ function renderUsagePage(stats, st, prices) {
         <div class="usage-days">
           ${USAGE_RANGES.map(([v, label]) => `<button class="btn btn-small" data-range="${v}">${label}</button>`).join('')}
           <button class="btn btn-small" id="usage-refresh-btn" title="立即刷新">刷新</button>
+          <button class="btn btn-small btn-danger" id="usage-reset-btn">重置统计</button>
         </div>
+      </div>
+      <div class="usage-since" hidden>
+        <span data-field="since" role="status"></span>
+        <button class="btn btn-small" id="usage-restore-btn">恢复历史统计</button>
       </div>
 
       <!-- 估算成本放第一张：它是这张页的主指标（accent 描边/底色突出）。
@@ -492,6 +497,8 @@ function renderUsagePage(stats, st, prices) {
     });
   });
   $('#usage-refresh-btn')?.addEventListener('click', () => loadUsageView({ force: true }));
+  $('#usage-reset-btn').addEventListener('click', () => changeUsageStart('reset'));
+  $('#usage-restore-btn').addEventListener('click', () => changeUsageStart('restore'));
 
   // 行点击 → 弹明细
   box.querySelector('[data-table="days"]')?.addEventListener('click', (e) => {
@@ -533,6 +540,13 @@ function updateUsagePage(stats, st, prices) {
   if (!box) return;
   // 记住最近一次渲染参数：供「展开全部/收起」按钮原地重绘（不重新请求接口）
   state.usageRenderArgs = { stats, st, prices };
+  const since = box.querySelector('.usage-since');
+  since.hidden = !stats.resetAt;
+  if (stats.resetAt) {
+    const label = since.querySelector('[data-field="since"]');
+    const text = '仅统计 ' + new Date(stats.resetAt).toLocaleString('zh-CN', { hour12: false }) + ' 起的新运行';
+    if (label.textContent !== text) label.textContent = text;
+  }
   const t = stats?.totals || {};
   const cfg = state.config || {};
 
@@ -727,6 +741,32 @@ function updateUsagePage(stats, st, prices) {
  * 3. 竞态防护：请求期间用户可能切走或改了时间范围，回来时丢弃过期结果
  */
 let usageLoadToken = 0;          // 每次加载递增，用于丢弃过期结果
+let usageChanging = false;
+
+async function changeUsageStart(action) {
+  if (usageChanging) return;
+  const previous = state.usageStats?.resetAt || 0;
+  const restore = action === 'restore';
+  usageChanging = true;
+  try {
+    const confirmed = await uiConfirm(restore
+      ? '将取消统计起点，重新计入所选时间范围内保留的历史用量。'
+      : '所有时间范围和顶部今日用量将从现在重新统计。已经开始的运行仍归入历史。\n\n聊天、记忆、日记和调用记录都会保留。可随时恢复历史统计，服务商账单不受影响。',
+    { title: restore ? '恢复历史统计' : '重置用量统计', okText: restore ? '确认恢复' : '确认重置' });
+    if (!confirmed) return;
+    await api('/api/usage/reset', { method: 'POST', body: JSON.stringify({ action, previous }) });
+    ++usageLoadToken;
+    usageLastData = null;
+    state.usageStats = state.usageRenderArgs = null;
+    if (restore) usageRange = 'all';
+    await Promise.all([refreshStatus(), state.tab === 'usage' && loadUsageView({ force: true })]);
+  } catch (error) {
+    alert('用量统计更新失败，请刷新确认。' + error.message);
+  } finally {
+    usageChanging = false;
+  }
+}
+
 let usageLastData = null;        // 上一次加载成功的数据：{ range, stats, st, prices }
                                  // 用于切回用量页时先立即画出旧内容，避免"黑一下"
 
@@ -736,14 +776,17 @@ async function loadUsageView({ force = false } = {}) {
 
   // ── 轮询刷新：只更新数值，不重建 DOM ──
   if (!force) {
+    if (usageChanging) return;
+    const token = usageLoadToken;
     try {
       const [stats, st] = await Promise.all([
         api(`/api/usage/stats?range=${usageRange}`),
         api('/api/status')
       ]);
       // 用户可能已经切走页签了，那就别动了
-      if (state.tab !== 'usage') return;
+      if (state.tab !== 'usage' || token !== usageLoadToken || usageChanging) return;
       state.usageStats = stats;
+      usageLastData = { range: usageRange, stats, st, prices: state.modelPrices || {} };
       // ⚠️ 价格不用再请求：启动时已加载进 state.modelPrices（/api/model-prices），
       //    更新时按需拉取即可。曾经这里请求了一个**不存在的** /api/usage/prices，
       //    404 会让整个 Promise.all reject → 用量页永远加载失败。
