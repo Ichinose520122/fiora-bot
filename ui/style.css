@@ -666,6 +666,10 @@ tr.chat-del-selected td { background: var(--err-soft); box-shadow: inset 2px 0 0
   display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap;
 }
 .usage-days { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.usage-since {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin: -4px 0 16px; color: var(--tx2); font-size: 13px;
+}
 .usage-h3 { font-size: 17px; margin-bottom: 3px; }
 
 /* 指标卡 + spark

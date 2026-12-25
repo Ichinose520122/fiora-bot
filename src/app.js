@@ -1206,10 +1206,10 @@ async function refreshUsageArchive(dir, files, sig) {
   return next;
 }
 
-async function collectUsageRows({ range }) {
+async function collectUsageRows({ range, resetAt = 0 }) {
   const win = resolveRange(range);
   // 命中缓存就直接返回（注意 rows 会被调用方改写字段，所以必须给副本）
-  const sig = sessionsDirSignature() + '@' + String(range);
+  const sig = sessionsDirSignature() + '@' + String(range) + '@' + resetAt;
   if (usageRowsCache.rows && usageRowsCache.key === sig
       && (Date.now() - usageRowsCache.at) < USAGE_CACHE_TTL_MS) {
     return {
@@ -1240,6 +1240,7 @@ async function collectUsageRows({ range }) {
   for (const f of files) {
     const parsed = archive.get(f);
     if (!parsed) continue;
+    if (resetAt && parsed.started <= resetAt) continue;
     // started 只用于工具/搜索归窗；调用行一律按 r.at 过滤，started 缺失不再丢行
     const started = Number(parsed.started) || Number(parsed.mtime) || 0;
     if (started >= win.start && started <= win.end) {
@@ -1426,19 +1427,21 @@ function listUsageDayKeys() {
  * 从档案层聚合出"某一个自然日"的统计（不使用快照 —— 这是重算路径）。
  * 返回与 buildUsageStats 的 days/chats/models 三段同构的聚合体。
  */
-function aggregateDayFromArchive(archive, dayKey) {
+function aggregateDayFromArchive(archive, dayKey, resetAt = 0) {
   const dayStart = new Date(dayKey + 'T00:00:00');
   if (isNaN(dayStart.getTime())) return null;
   const dayEnd = dayStart.getTime() + 24 * 60 * 60 * 1000 - 1;
   const rows = [];
   let searchCount = 0;
   const toolCounts = Object.create(null);
+  const hourSearch = Array(24).fill(0);
   for (const parsed of archive.values()) {
-    if (!parsed) continue;
+    if (!parsed || (resetAt && parsed.started <= resetAt)) continue;
     // started 只用于工具/搜索归日；调用行一律按 r.at 入桶（started 缺失不再连坐丢行）
     const started = Number(parsed.started) || Number(parsed.mtime) || 0;
     if (started >= dayStart.getTime() && started <= dayEnd) {
       searchCount += parsed.searchCount || 0;
+      hourSearch[new Date(started).getHours()] += parsed.searchCount || 0;
       for (const [name, n] of Object.entries(parsed.toolCounts || {})) {
         toolCounts[name] = (toolCounts[name] || 0) + n;
       }
@@ -1458,15 +1461,6 @@ function aggregateDayFromArchive(archive, dayKey) {
     return { ...m, vendor, model };
   });
   // 按小时桶（今日 spark / 悬停提示）；搜索按会话 start 落到对应小时
-  const hourSearch = Array(24).fill(0);
-  for (const parsed of archive.values()) {
-    if (!parsed) continue;
-    const started = Number(parsed.started) || Number(parsed.mtime) || 0;
-    if (started >= dayStart.getTime() && started <= dayEnd) {
-      const sc = Number(parsed.searchCount) || 0;
-      if (sc) hourSearch[new Date(started).getHours()] += sc;
-    }
-  }
   const hours = [];
   for (let h = 0; h < 24; h++) {
     const hs = dayStart.getTime() + h * 60 * 60 * 1000;
@@ -1488,7 +1482,7 @@ function aggregateDayFromArchive(archive, dayKey) {
  *
  * @returns {Promise<{stats: object, usedSnapshotDays: number, recomputedDays: number}>}
  */
-async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
+async function buildUsageStatsWithSnapshots({ range = '7', resetAt = 0 } = {}) {
   const win = resolveRange(range);
   const todayKey = dayKeyOf(Date.now());
   const todayStart = new Date(todayKey + 'T00:00:00').getTime();
@@ -1497,12 +1491,17 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { files = []; }
 
   // 已完结日：直接读按天文件；缺失的才记入待回算
-  const fromTs = win.mode === 'all' ? 0 : win.start;
+  const fromTs = Math.max(win.start, resetAt);
+  const resetDay = resetAt ? dayKeyOf(resetAt) : null;
   const wantedDays = completedDayKeys(fromTs);
   const dayAggs = [];   // { day, aggregates }
   const needDays = [];
   for (const dayKey of wantedDays) {
-    const agg = loadUsageDayFile(dayKey);
+    const full = loadUsageDayFile(dayKey);
+    // On the reset day the original daily total includes older runs. Keep both views.
+    let agg = full;
+    if (resetAt && full?.afterReset?.resetAt === resetAt) agg = full.afterReset.aggregates;
+    else if (dayKey === resetDay) agg = null;
     if (agg && !isEmptyDayAgg(agg)) dayAggs.push({ day: dayKey, aggregates: agg });
     else if (!agg) needDays.push(dayKey);
   }
@@ -1515,9 +1514,17 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
     const minNeed = Math.min(...needDays.map((d) => new Date(d + 'T00:00:00').getTime()));
     archive = await collectArchiveForWindow(dir, files, minNeed);
     for (const dayKey of needDays) {
-      const agg = aggregateDayFromArchive(archive, dayKey);
-      if (!agg) continue;
-      saveUsageDayFile(dayKey, agg);   // 固化，下次点用量页不再扫
+      const full = loadUsageDayFile(dayKey) || aggregateDayFromArchive(archive, dayKey);
+      if (!full) continue;
+      let agg = full;
+      if (resetAt) {
+        // An older run can also finish across midnight.
+        agg = aggregateDayFromArchive(archive, dayKey, resetAt);
+        if (dayKey === resetDay || agg.totals.runs !== full.totals.runs) {
+          full.afterReset = { resetAt, aggregates: agg };
+        }
+      }
+      saveUsageDayFile(dayKey, full);
       // 空日不进列表：30 天窗口会把「窗口起点→有数据那天」之间的空白日全枚举，
       // 全 0 的日子既不该占柱图也不该进按天表
       if (isEmptyDayAgg(agg)) continue;
@@ -1531,7 +1538,7 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
   let todayAgg = null;
   if (includesToday) {
     if (!archive) archive = await collectArchiveForWindow(dir, files, todayStart);
-    todayAgg = aggregateDayFromArchive(archive, todayKey);
+    todayAgg = aggregateDayFromArchive(archive, todayKey, resetAt);
   }
 
   // days 行带 searchCount：搜索是会话级计数，原先只在聚合顶层 → 柱图恒 0
@@ -1550,7 +1557,7 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
     for (const groups of groupsList) {
       for (const g of groups || []) {
         const key = String(g.key ?? '');
-        if (!map.has(key)) map.set(key, { key, ...g, runs: 0, exactCalls: 0, cost: 0 });
+        if (!map.has(key)) map.set(key, { key, ...costOfRows([]) });
         const t = map.get(key);
         t.cost += Number(g.cost) || 0;
         t.peakCost += Number(g.peakCost) || 0;
@@ -1563,6 +1570,9 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
         t.totalTokens += Number(g.totalTokens) || 0;
         t.runs += Number(g.runs) || 0;
         t.exactCalls += Number(g.exactCalls) || 0;
+        t.hasPeakModel ||= Boolean(g.hasPeakModel);
+        t.cacheHitRate = t.promptTokens ? Math.min(1, t.cachedTokens / t.promptTokens) : 0;
+        t.peakRatio = t.totalTokens ? t.peakTokens / t.totalTokens : 0;
       }
     }
     let out = [...map.values()];
@@ -1622,6 +1632,7 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
       chats,
       models
     },
+    dayAggregates: todayAgg ? [...dayAggs, { day: todayKey, aggregates: todayAgg }] : dayAggs,
     recomputedDays: recomputed,
     usedSnapshotDays: wantedDays.length - recomputed
   };
@@ -1696,14 +1707,14 @@ function groupBy(rows, field, limit = 0) {
 /** 主统计：按天 / 按会话 / 按模型三个维度。
  * 2026-09-19 起优先走"按日快照"路径（历史日聚合固化在 data/usage-daily.json，
  * 只实时算今天），快照层出错时自动回落到旧的实时聚合 —— 用量页绝不能白屏。 */
-async function buildUsageStats({ range = '7' } = {}) {
+async function buildUsageStats({ range = '7', resetAt = 0 } = {}) {
   try {
-    const { stats } = await buildUsageStatsWithSnapshots({ range });
+    const { stats } = await buildUsageStatsWithSnapshots({ range, resetAt });
     if (stats && stats.totals) return stats;
   } catch (error) {
     console.warn('[usage] 快照统计路径失败，回落实时聚合：', error?.message ?? error);
   }
-  const { rows, win, searchCount, toolCounts } = await collectUsageRows({ range });
+  const { rows, win, searchCount, toolCounts } = await collectUsageRows({ range, resetAt });
   const totals = costOfRows(rows);
   // 单日/24小时场景下"按天"没有意义（只有一行），由前端决定是否隐藏
   // 按天分桶需要 dayKey 字段
@@ -1760,20 +1771,14 @@ async function buildUsageStats({ range = '7' } = {}) {
  * 明细弹窗走按天文件：dim=day 读该日文件；dim=chat/model 跨日取同 key 分组。
  * 对不上（缺文件）返回 null，回落全量扫。
  */
-function tryBreakdownFromDayFiles({ range, dim, key, by }) {
+async function tryBreakdownFromDayFiles({ range, dim, key, by, resetAt }) {
   if (!dim) return null;
   // 日文件只有「按会话」「按模型」两份平行聚合，没有 chat×model 交叉表。
   // 交叉下钻（会话→各模型 / 模型→各群聊）必须回落全量扫 ——
   // 否则会把 dim 自己的 key 再当成 by 的行（表现为「各模型」里出现群号）。
   if ((dim === 'chat' && by === 'model') || (dim === 'model' && by === 'chat')) return null;
-  const win = resolveRange(range);
-  const fromTs = win.mode === 'all' ? 0 : win.start;
-  const wantedDays = completedDayKeys(fromTs);
-  const aggs = [];
-  for (const dayKey of wantedDays) {
-    const agg = loadUsageDayFile(dayKey);
-    if (agg) aggs.push({ day: dayKey, aggregates: agg });
-  }
+  // 明细和总览使用相同的重置日、已完结日和今日数据。
+  const { dayAggregates: aggs } = await buildUsageStatsWithSnapshots({ range, resetAt });
   if (!aggs.length) return null;
   const emptyTotals = () => ({
     cost: 0, peakCost: 0, offPeakCost: 0, peakTokens: 0, offPeakTokens: 0,
@@ -1830,11 +1835,11 @@ function tryBreakdownFromDayFiles({ range, dim, key, by }) {
   return pack(sum, groups);
 }
 
-async function buildUsageBreakdown({ range = '7', dim = '', key = '', by = '' } = {}) {
+async function buildUsageBreakdown({ range = '7', dim = '', key = '', by = '', resetAt = 0 } = {}) {
   // 能走按天文件就走：避免每次点明细行都全量扫 sessions/
-  const dayFileHit = tryBreakdownFromDayFiles({ range, dim, key, by });
+  const dayFileHit = await tryBreakdownFromDayFiles({ range, dim, key, by, resetAt }).catch(() => null);
   if (dayFileHit) return dayFileHit;
-  const { rows, win } = await collectUsageRows({ range });
+  const { rows, win } = await collectUsageRows({ range, resetAt });
   for (const r of rows) r.dayKey = dayKeyOf(r.at);
   // dim/by 为 model 时按复合身份匹配（模型 + 供应商）
   const fieldOf = (d) => (d === 'day' ? 'dayKey' : d === 'model' ? 'modelKey' : 'chatKey');
