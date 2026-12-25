@@ -12,7 +12,8 @@ import { isGloballyBlocked } from './community.js';
 import { allowed, getConfig, storeConfigForChat, personaForChat } from './config.js';
 import { vendorOfConfig } from './model-prices.js';
 import { randInt } from './util.js';
-import { buildSystemPrompt, buildUserPrompt, resolveContextTier } from './prompt.js';
+import { buildSystemPrompt, buildTriggerBlock, buildUserPrompt, resolveContextTier } from './prompt.js';
+import { groupBinding, groupGrant } from './fish-tools.js';
 import { chatCompletion, chatCompletionWithRetry, addUsage, isRetryableError } from './llm.js';
 import { buildToolDefs, toOpenAiTools, executeTool } from './tools.js';
 import { modelImageVerdict } from './vision-scan.js';
@@ -346,7 +347,8 @@ export class Orchestrator {
 
   // ── 核心循环 ───────────────────────────────────────────────────────────
 
-  async wake(chatKey, { proactive = false, waitingSessionId = null, reuseSessionId = null } = {}) {
+  async wake(chatKey, { proactive = false, idleFish = false, waitingSessionId = null, reuseSessionId = null } = {}) {
+    if (idleFish && (!proactive || this.paused || !chatKey.startsWith('group:'))) return;
     if (this.aborted) { if (waitingSessionId) this.#finishWaiting(waitingSessionId, 'aborted'); return; }
     if (this.paused && !proactive) { if (waitingSessionId) this.#finishWaiting(waitingSessionId, 'aborted'); return; }
     if (this.runningChats.has(chatKey)) return;
@@ -364,6 +366,7 @@ export class Orchestrator {
     if (String(chatKey).startsWith('group:')) {
       const muted = await this.#checkSelfMuted(chatKey);
       if (muted) {
+        if (idleFish) return;
         const marked = this.store.markAllRead(chatKey);
         if (waitingSessionId) this.#finishWaiting(waitingSessionId, 'aborted', '机器人被禁言');
         this.emit('chat-update', chatKey);
@@ -373,6 +376,7 @@ export class Orchestrator {
 
     // 全局并发限制：满了就稍后重试
     if (this.runningChats.size >= Math.max(1, Number(getConfig().maxConcurrentRuns) || 2)) {
+      if (idleFish) return;
       if (waitingSessionId) {
         const s = this.sessions.get(waitingSessionId);
         // sessions.get 判过 status 后 current.get 仍可能是 undefined
@@ -499,6 +503,9 @@ export class Orchestrator {
         if (waitingSessionId) this.#finishWaiting(waitingSessionId, 'aborted');
         return; // 没有未读就不空跑
       }
+    } else if (idleFish) {
+      // 自主创作独立于聊天，不能消费等待响应的群消息。
+      if (this.paused || this.store.unreadCount(chatKey) || this.runningChats.has(chatKey)) return;
     } else {
       // 主动机会：不打扰、无触发批，只带状态
       this.store.drainUnread(chatKey); // 把可能的零星未读一并处理掉
@@ -538,7 +545,7 @@ export class Orchestrator {
     // 触发摘要
     const first = triggerEntries[0];
     const triggerSummary = proactive
-      ? '主动机会（冷场开话题）'
+      ? (idleFish ? '主动机会（小鱼自主创作）' : '主动机会（冷场开话题）')
       : (first ? `${first.senderName || first.senderId}：${String(first.text || '').slice(0, 40)}` : '');
 
     // 把“等待中”会话原地转成运行中；没有等待会话（主动/手动唤醒/原地重试）才走别的分支
@@ -583,12 +590,12 @@ export class Orchestrator {
     // 已经说过话的会话宁可记为 error，也不能让群里看到两遍同样的话。
     // 次数可在设置里配（sessionRetryAttempts，默认 2 = 最多 3 次尝试）；
     // 0 = 关闭自动重试（失败会话仍可在会话页手动重试）。
-    const MAX_SESSION_ATTEMPTS = Math.max(1, 1 + (Math.min(5, Math.max(0, Number(getConfig().sessionRetryAttempts) ?? 0) || 0)));
+    const MAX_SESSION_ATTEMPTS = idleFish ? 1 : Math.max(1, 1 + (Math.min(5, Math.max(0, Number(getConfig().sessionRetryAttempts) ?? 0) || 0)));
     let lastError = null;
     try {
       for (let attempt = 1; attempt <= MAX_SESSION_ATTEMPTS; attempt++) {
         try {
-          await this.#runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, seq, contextLimit: effectiveTier.count, tierInfo: effectiveTier, activeTopic: activeState ? activeState.topic : null });
+          await this.#runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, idleFish, seq, contextLimit: effectiveTier.count, tierInfo: effectiveTier, activeTopic: activeState ? activeState.topic : null });
           lastError = null;
           break;
         } catch (error) {
@@ -730,7 +737,7 @@ export class Orchestrator {
     });
   }
 
-  async #runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, seq, contextLimit = null, tierInfo = null, activeTopic = null }) {
+  async #runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, idleFish, seq, contextLimit = null, tierInfo = null, activeTopic = null }) {
     const cfg = getConfig();
     // 开一轮新运行：清空回复安全网的候选草稿池（草稿只在"这一次运行"内有意义，
     // 跨运行留着会把上一次的句子当成这次可以发的原句）。
@@ -742,6 +749,19 @@ export class Orchestrator {
     const abortController = new AbortController();
     this.sessionAbortControllers.set(session.id, abortController);
     const abortSignal = abortController.signal;
+    const fishGrant = kind === 'group' && (!proactive || idleFish)
+      ? await groupGrant(this.onebot, chatId, triggerEntries, idleFish) : null;
+    if (idleFish) {
+      try {
+        if (fishGrant) await this.#createFreely(session, { chatKey, chatId, fishGrant, signal: abortSignal });
+      } finally {
+        this.sessionAbortControllers.delete(session.id);
+      }
+      const status = session.error ? 'error' : session.sent.length ? 'done' : 'noreply';
+      this.sessions.finish(session.id, status);
+      this.emit('session-end', { sessionId: session.id, chatKey, status, sent: session.sent.length, usage: session.usage });
+      return;
+    }
     let chatName = '';
     try {
       chatName = typeof this.onebot.getChatName === 'function'
@@ -766,6 +786,7 @@ export class Orchestrator {
     const searchEnabled = cfg.webSearch?.enabled !== false;
     const toolsCfg = cfg.tools || {};
     const skillContext = {
+      fishGrant,
       platform: this.onebot.platform,
       selfNickname: this.onebot.selfNickname,
       allowProfile: this.onebot.allowProfile,
@@ -830,7 +851,11 @@ export class Orchestrator {
         ? [{ id: 'owner-rules-run', title: '', priority: 72, content: ownerRules }]
         : []
     });
-    const userPrompt = buildUserPrompt({
+    // 授权轮只带主人当前发言，避免群历史和引用中的请求借用权限。
+    const userPrompt = fishGrant ? [
+      '【群聊 · 主人本轮直接提及你】你可以根据自己此刻的心情决定是否画画、写日记、寄信或换装，无需等待主人下指令。不要公开信件、收件地址、日记原文或账号标识。',
+      buildTriggerBlock(triggerEntries.map(m => ({ ...m, reply: null })), { selfNickname, kind, chatId })
+    ].join('\n') : buildUserPrompt({
       chatKey, kind, chatId, chatName,
       triggerEntries,
       store: this.store,
@@ -918,6 +943,7 @@ export class Orchestrator {
 
     const ctx = {
       signal: abortSignal,
+      fishGrant,
       chatUid: skillContext.chatUid,
       chatKey, kind, chatId,
       selfId: this.onebot.selfId,
@@ -1142,6 +1168,12 @@ export class Orchestrator {
       for (const call of toolCalls) {
         const name = call?.function?.name ?? '';
         const argsRaw = call?.function?.arguments ?? '{}';
+        // 模型读入其他工具的数据后，不再让返回的群消息、记忆或网页借用主人权限。
+        if (ctx.fishGrant) {
+          const def = toolDefs.find(d => d.id === name || d.name === name);
+          if (!['whale-journal', 'fish-mail', 'fish-profile'].includes(def?.skillId)
+            && !['send_message', 'send_sticker', 'finish'].includes(def?.id)) ctx.fishGrant = null;
+        }
         if (name === 'web_search' || name === 'web_fetch') webSearchCount += 1;
         session.webSearchCount = webSearchCount;
         markActivity(`正在调用 ${name}…`);
@@ -1365,6 +1397,51 @@ export class Orchestrator {
 
   // ── 主动开话题 ─────────────────────────────────────────────────────────
 
+  // 只把人设和时间交给模型。群历史、他人消息、记忆和普通聊天工具不进入自主创作。
+  async #createFreely(session, { chatKey, chatId, fishGrant, signal }) {
+    const cfg = getConfig();
+    const skillContext = { kind: 'group', chatKey, chatId, fishGrant, platform: 'fiora',
+      proactive: true, allowProfile: this.onebot.allowProfile };
+    const draw = 'whale-journal__draw_image';
+    const choices = new Set([draw, 'whale-journal__journal_write', 'fish-mail__send_email', 'fish-profile__update_profile']);
+    const ready = id => !this.paused && !this.aborted && !signal.aborted && !this.store.unreadCount(chatKey)
+      && getToolAvailability(id, { skills: skillManager, toolsCfg: getConfig().tools,
+        runtimeContext: skillContext }).enabled;
+    const persona = personaForChat(chatKey);
+    session.model = cfg.api.model;
+    session.vendor = vendorOfConfig(cfg);
+    session.systemPrompt = [
+      persona.roleText || persona.botName,
+      '现在是你自己的闲暇时间。没有人给你指令，你可以自由决定画一幅画发给群友、记下此刻心情、给固定的主人寄一封私人信件、换装，也可以安静结束。只做自己想做的事，不编造经历、不公开隐私、不冒充别人。',
+      '只能使用所列工具。每次最多调用一个。想把画附在日记或信里，或用作头像，可以先画一张 draft，再用返回的 imageId 完成一次操作。chat 会直接把画发到群里。没有工具调用则安静结束。'
+    ].filter(Boolean).join('\n');
+    session.userPrompt = '现在是' + new Date().toLocaleString('zh-CN') + '。';
+    session.promptChars = session.systemPrompt.length + session.userPrompt.length;
+    const messages = [{ role: 'system', content: session.systemPrompt }, { role: 'user', content: session.userPrompt }];
+    const ctx = { ...skillContext, session, signal, onebot: this.onebot, sender: this.sender };
+    for (let round = 1; round <= 2; round++) {
+      const defs = this.toolDefs.filter(d => choices.has(d.id) && ready(d.id));
+      if (!defs.length) return;
+      const response = await chatCompletionWithRetry({ messages, tools: toOpenAiTools(defs), signal, skillContext });
+      session.rounds = round;
+      session.model = response.model || session.model;
+      if (response._usedApi) session.vendor = vendorOfConfig({ api: response._usedApi, providers: cfg.providers });
+      addUsage(session.usage, response.usage);
+      session.usage.calls++;
+      const calls = response.message?.tool_calls;
+      const call = calls?.[0];
+      const name = call?.function?.name;
+      if (calls?.length !== 1 || !defs.some(d => d.id === name) || !ready(name)) return;
+      const result = await executeTool(defs, ctx, name, call.function.arguments);
+      // 不在会话记录中保存正文、工具参数或模型返回的草稿。
+      session.messages.push({ toolCall: { name, isError: result.isError, result: result.isError ? '操作未完成' : '已完成' } });
+      if (result.isError) { session.error = '自主创作未完成'; return; }
+      if (name !== draw || session.sent.length) return;
+      choices.delete(draw);
+      messages.push(response.message, { role: 'tool', tool_call_id: call.id, name, content: result.content });
+    }
+  }
+
   startProactiveLoop() {
     this.stopProactiveLoop();
     const tick = async () => {
@@ -1376,12 +1453,21 @@ export class Orchestrator {
       this.proactiveTimer = setTimeout(() => { tick().catch(() => {}); }, next);
       if (this.aborted || this.paused || cfg.proactive?.enabled !== true) return;
       if (this.runningChats.size >= Math.max(1, Number(cfg.maxConcurrentRuns) || 2)) return;
-      if (Math.random() > (Number(cfg.proactive?.probability) || 0.25)) return;
+      if (Math.random() >= Number(cfg.proactive?.probability ?? 0.25)) return;
       // 仅在既有的主动机会里考虑经技能授权的私聊。
       const candidates = await this.#proactiveCandidates(cfg);
       if (this.aborted || this.paused || !candidates.length) return;
-      const chatKey = candidates[Math.floor(Math.random() * candidates.length)];
-      this.wake(chatKey, { proactive: true }).catch((error) => console.error('[orchestrator] proactive 出错:', error));
+      // 共用主动聊天的机会。每个授权群只增加一次创作选项，不按技能数量加权。
+      const groups = new Set();
+      for (const name of ['whale-journal', 'fish-mail', 'fish-profile']) {
+        const skill = cfg.skills?.[name];
+        const binding = skill?.enabled && skill.allowAutonomous === true && groupBinding(skill);
+        if (binding && this.onebot.allowedGroupIds?.includes(binding.group) && candidates.includes('group:' + binding.group)) groups.add(binding.group);
+      }
+      for (const group of groups) candidates.push({ fishKey: 'group:' + group });
+      const choice = candidates[Math.floor(Math.random() * candidates.length)];
+      const options = choice.fishKey ? { proactive: true, idleFish: true } : { proactive: true };
+      this.wake(choice.fishKey || choice, options).catch((error) => console.error('[orchestrator] proactive 出错:', error));
     };
     this.proactiveTimer = setTimeout(() => { tick().catch(() => {}); }, 15000);
   }
@@ -1407,6 +1493,7 @@ export class Orchestrator {
       const [kind, id] = chatKey.split(':');
       if (kind === 'group') {
         if (allowGroups.length > 0 ? !allowGroups.includes(id) : !cfg.allowAllWhenEmpty) continue;
+        if (!allowed('group', id, cfg)) continue;
       } else if (kind !== 'private' || !peers.has(id)) continue;
       const meta = this.store.getChatMeta(chatKey);
       if (meta.unread > 0) continue;
