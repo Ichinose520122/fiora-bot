@@ -1742,3 +1742,22 @@ details.collapsible.coll-shut > summary::after { transform: rotate(0deg); }
     scroll-behavior: auto !important;
   }
 }
+
+.whale-journal {
+  width: min(92vw, 540px); margin: auto; padding: 0;
+  background: #fffaf0; color: #263e51; border: 1px solid #eadfc9; border-radius: 16px;
+  box-shadow: 0 18px 60px #132b4940;
+}
+.whale-journal::backdrop { background: #132b4970; }
+.whale-journal :is(header,footer) {
+  display: flex; align-items: center; justify-content: space-between; padding: 14px 22px;
+  color: #22516b; background: #f7efdf; font-size: 14px;
+}
+.whale-journal button { padding: 6px 12px; border: 1px solid #a7c5d1; border-radius: 20px; background: #fff; color: #22516b; cursor: pointer; }
+.whale-journal button:disabled { opacity: .4; cursor: default; }
+.whale-journal article {
+  padding: 22px clamp(18px, 5vw, 38px); max-height: 60vh; overflow: auto; white-space: pre-wrap;
+  font: 16px/2 Georgia, "Songti SC", serif; overflow-wrap: anywhere;
+}
+.whale-journal h3 { margin: 0 0 12px; color: #287383; font-size: 18px; }
+.whale-journal img { display: block; width: min(100%, 320px); margin: 16px auto; }

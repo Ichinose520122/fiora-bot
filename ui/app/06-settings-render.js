@@ -1402,6 +1402,8 @@ function renderModulePage(kind) {
     const settingsBtn = allFields.length
       ? `<button class="mcard-gear" data-skill-id="${esc(s.id)}" title="设置（${allFields.length} 项）" aria-label="打开 ${esc(s.name)} 的设置">⚙</button>`
       : '';
+    const journalBtn = s.implementedCapabilities?.includes('journal.page') && active
+      ? '<button type="button" class="btn btn-small journal-open">翻日记</button>' : '';
     const uploadBtn = `<button class="mcard-upload" data-skill-id="${esc(s.id)}" data-skill-kind="${kind}" title="上传到市场" aria-label="上传 ${esc(s.name)} 到市场">⬆</button>`;
     const haystack = [s.id, s.name, s.description, s.dir].filter(Boolean).join(' ').toLowerCase();
     return `
@@ -1412,7 +1414,7 @@ function renderModulePage(kind) {
         <div class="mcard-desc">${esc(s.description || '（没有写介绍）')}</div>
         ${errLine ? `<div class="mcard-err">${esc(errLine)}</div>` : ''}
       </div>
-      <div class="mcard-acts">${uploadBtn}${settingsBtn}</div>
+      <div class="mcard-acts">${journalBtn}${uploadBtn}${settingsBtn}</div>
     </div>`;
   };
 
@@ -1493,6 +1495,12 @@ function bindModulePageEvents(kind) {
   // 用全局 $$ 会把另一页的卡片也绑一遍 —— 同一个开关被绑两次，一次切换会发两个请求。
   const scope = $(meta.boxSel);
   if (!scope) return;
+  const journal = scope.querySelector('.journal-open');
+  journal?.addEventListener('keydown', e => e.stopPropagation());
+  journal?.addEventListener('click', e => {
+    e.stopPropagation();
+    openWhaleJournal();
+  });
   scope.querySelectorAll('.skill-settings-btn, .mcard-gear').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();   // 齿轮在卡片内部，点它不能触发整卡开关
@@ -1715,4 +1723,51 @@ async function refreshPromptPreview(overrides = null) {
   $$('.prompt-preview-content').forEach((pre) => {
     pre.textContent = renderPromptPreviewText();
   });
+}
+
+function openWhaleJournal() {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'whale-journal';
+  dialog.innerHTML = `
+    <header><strong>小鲸鱼日记</strong><button type="button" aria-label="关闭">关闭</button></header>
+    <article aria-live="polite"></article>
+    <footer><button type="button">更早一篇</button><span></span><button type="button">更新一篇</button></footer>`;
+  document.body.append(dialog);
+  const [close, earlier, later] = dialog.querySelectorAll('button');
+  const page = dialog.querySelector('article');
+  const number = dialog.querySelector('footer span');
+  close.onclick = () => dialog.close();
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  async function turn(offset) {
+    earlier.disabled = later.disabled = true;
+    page.textContent = '翻页中…';
+    number.textContent = '';
+    try {
+      const { entry, image, index, total, error } = await api('/api/whale-journal?offset=' + offset);
+      if (error) { page.textContent = error; return; }
+      if (!entry) { page.textContent = '还没有日记。等小鲸鱼写下第一篇吧。'; return; }
+      const heading = document.createElement('h3');
+      heading.textContent = entry.date + (entry.mood ? ' · ' + entry.mood : '');
+      page.replaceChildren(heading);
+      const split = entry.anchor ? entry.text.indexOf(entry.anchor) + entry.anchor.length : entry.text.length;
+      page.append(entry.text.slice(0, split));
+      if (image) {
+        const img = document.createElement('img');
+        img.alt = '小鲸鱼的插画';
+        img.src = 'data:image/png;base64,' + image;
+        page.append(img);
+      }
+      page.append(entry.text.slice(split));
+      page.scrollTop = 0;
+      number.textContent = (total - index) + ' / ' + total;
+      earlier.disabled = index + 1 >= total;
+      later.disabled = index === 0;
+      earlier.onclick = () => turn(index + 1);
+      later.onclick = () => turn(index - 1);
+    } catch (err) {
+      page.textContent = err.message || '日记暂时打不开';
+    }
+  }
+  dialog.showModal();
+  turn(0);
 }

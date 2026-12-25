@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getConfig, updateConfig, ROOT, DATA_DIR } from './config.js';
+import { allowed, getConfig, updateConfig, ROOT, DATA_DIR } from './config.js';
 import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes } from './onebot.js';
 import { FioraClient } from './fiora-client.js';
 import { isAtMe } from './prompt.js';
@@ -41,17 +41,6 @@ try {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, '..', 'ui');
-
-// ── 白名单判断（移植自原版 allowed()） ───────────────────────────────────
-function allowed(kind, id, cfg) {
-  const s = String(id);
-  const denyList = cfg.deny?.[kind] ?? cfg.deny?.[`${kind}s`] ?? [];
-  if (denyList.map(String).includes(s)) return false;
-  const allowList = cfg.allow?.[kind] ?? cfg.allow?.[`${kind}s`] ?? [];
-  if (allowList.length > 0) return allowList.map(String).includes(s);
-  if (cfg.fiora?.enabled || cfg.fiora?.apiKey || process.env.FIORA_BOT_KEY) return true;
-  return cfg.allowAllWhenEmpty === true;
-}
 
 // ── 版本更新检查 ─────────────────────────────────────────────────────
 // 线上版本信息只有一份：kondius.cn/qq-agent/version.json（发版时手动改）。
