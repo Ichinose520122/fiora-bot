@@ -1425,6 +1425,11 @@ async function saveConfig({ quiet = false } = {}) {
       maxPerMinute: Number(val('#sc-maxpermin', c.send?.maxPerMinute ?? 80)) || 80,
       maxPerHour: Number(val('#sc-maxperhour', c.send?.maxPerHour ?? 500)) || 500
     };
+    patch.fish = {
+      groupMode: val('#cfg-fish-mode', c.fish?.groupMode || 'mention'),
+      windowMinutes: Math.min(60, Math.max(1, Math.floor(Number(val('#cfg-fish-minutes', c.fish?.windowMinutes)) || 5))),
+      idleText: chk('#cfg-fish-text', c.fish?.idleText === true)
+    };
     patch.proactive = {
       ...(c.proactive || {}),
       enabled: chk('#cfg-proactive', !!c.proactive?.enabled),
@@ -1434,7 +1439,7 @@ async function saveConfig({ quiet = false } = {}) {
       // 静默改写成"1~2 分钟一次、10% 概率"（主动开话题突然变高频）。
       checkIntervalMinMs: Number(val('#cfg-pro-min', c.proactive?.checkIntervalMinMs)) || 1800000,
       checkIntervalMaxMs: Number(val('#cfg-pro-max', c.proactive?.checkIntervalMaxMs)) || 5400000,
-      probability: Number(val('#cfg-pro-prob', c.proactive?.probability ?? 0.25)) || 0.25
+      probability: Math.min(1, Math.max(0, Number(val('#cfg-pro-prob', c.proactive?.probability ?? 0.25) || '0.25')))
     };
     patch.sticker = {
       ...(c.sticker || {}),

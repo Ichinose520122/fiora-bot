@@ -475,15 +475,18 @@ function registerAllTools() {
     async execute(ctx, args) {
       const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
       const offset = Math.max(0, Number(args.offset) || 0);
-      const messages = ctx.store.recent(ctx.chatKey, { limit, offset: offset + (ctx.session.pastStateCount || 0) });
+      // 授权轮不向模型提供其他群员、转述、已撤回或机器人生成的内容。
+      const owner = ctx.fishGrant?.id;
+      const recent = ctx.store.recent(ctx.chatKey, { limit, offset: offset + (ctx.session.pastStateCount || 0), owner });
+      const messages = owner ? recent.filter(m => m.senderId === owner && !m.self && !m.recalled && !m.reply && !m.isPoke) : recent;
       return ok({
         count: messages.length,
         messages: messages.map((m) => ({
           messageId: m.mid ?? undefined,
           time: new Date(m.ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
           // sender 带 QQ 号（与提示词历史同口径）：模型按 id 对齐人，@/拍一拍/记印象才不会指错
-          sender: m.self ? '我' : `${m.senderName}${m.senderId ? `(${ctx.onebot?.platform === 'fiora' ? 'ID' : 'QQ'}:${m.senderId})` : ''}`,
-          senderId: m.self ? undefined : (m.senderId || undefined),
+          sender: owner ? '主人' : m.self ? '我' : `${m.senderName}${m.senderId ? `(${ctx.onebot?.platform === 'fiora' ? 'ID' : 'QQ'}:${m.senderId})` : ''}`,
+          senderId: owner || m.self ? undefined : (m.senderId || undefined),
           text: m.text
         }))
       });

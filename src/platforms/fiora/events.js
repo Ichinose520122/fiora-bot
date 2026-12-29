@@ -83,7 +83,11 @@ export class FioraEvents {
             this.#client.log('[Fiora] 当前服务端不支持断线补收，将继续接收实时消息');
             break;
           }
-          if (cursor && [400, 409].includes(response.status)) {
+          // 部分 Fiora 版本将过期游标归为 403。其他 403 可能是撤权，不能丢掉检查点。
+          const expired = cursor && response.status === 403
+            && (await response.json().catch(() => null))?.error === '游标已失效，请重新同步';
+          if (signal.aborted) return;
+          if (cursor && (expired || [400, 409].includes(response.status))) {
             this.#client.log('[Fiora] 消息恢复游标已失效，断线缺口可能无法补齐，将从当前时间继续');
             this.#eventCursor = undefined;
             continue;

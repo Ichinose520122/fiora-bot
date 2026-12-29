@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, allowed, getConfig } from './config.js';
+import { DATA_DIR, allowed, commandMuteTier, getConfig } from './config.js';
 import { isGloballyBlocked } from './community.js';
 
 export function owner(cfg) {
@@ -23,33 +23,97 @@ export function groupBinding(cfg) {
 function validGroup(bot, group, id) {
   return bot?.platform === 'fiora' && bot.connected && typeof bot.getGroupMemberList === 'function' && objectId.test(bot.selfId)
     && bot.selfId !== id && bot.allowedGroupIds?.includes(group)
-    && allowed('group', group, getConfig()) && !isGloballyBlocked(id);
+    && allowed('group', group, getConfig()) && !isGloballyBlocked(id)
+    && !(getConfig().blocklist?.[group] || []).map(String).includes(id);
 }
 
-// 一次唤醒只认这一批真实发送者。混合批次、普通主动聊天和历史消息没有权限。
-export async function groupGrant(bot, group, entries, autonomous = false) {
+function policy() {
+  const fish = getConfig().fish;
+  const minutes = Math.min(60, Math.max(1, Math.floor(Number(fish?.windowMinutes) || 5)));
+  return { mode: fish?.groupMode || 'mention', duration: minutes * 60000 };
+}
+
+function ownerMessage(entry, id) {
+  return entry?.senderId === id && !entry.self && !entry.recalled && !entry.isPoke && !!entry.mid;
+}
+
+function boundOwner(group, autonomous = false) {
   const cfg = getConfig();
-  const ids = ['whale-journal', 'fish-mail', 'fish-profile'];
-  for (const name of ids) {
+  for (const name of fishSkills) {
     const skill = cfg.skills?.[name];
-    if (!skill?.enabled) continue;
+    if (!skill?.enabled || (autonomous && skill.allowAutonomous !== true && cfg.fish?.idleText !== true)) continue;
     const binding = groupBinding(skill);
-    if (!binding || binding.group !== group) continue;
-    const { id } = binding;
-    if (!validGroup(bot, group, id)) return null;
-    if (autonomous) {
-      if (entries.length || !cfg.proactive?.enabled) return null;
-      if (skill.allowAutonomous !== true) continue;
-    } else if (!entries.some(m => m.atMe === true)
-      || !entries.every(m => m.senderId === id && !m.self && !m.recalled && !m.isPoke && m.mid)) return null;
-    const self = bot.selfId;
-    const members = await bot.getGroupMemberList(group).catch(() => []);
-    if (bot.selfId !== self || !members.some(m => m.user_id === id)) return null;
-    const grant = Object.freeze({ group, id, self, autonomous });
-    grants.add(grant);
-    return grant;
+    if (binding?.group === group) return binding.id;
   }
-  return null;
+}
+
+// 每个编排器独立持有。只允许验证成功的主人提及开启窗口，其他发言立即打断。
+export class OwnerTurns {
+  windows = new Map();
+
+  observe(chatKey, senderId) {
+    const current = this.windows.get(chatKey);
+    if (current && current.id !== senderId) this.windows.delete(chatKey);
+  }
+
+  accepts(bot, chatKey, entry) {
+    if (!chatKey.startsWith('group:') || bot?.platform !== 'fiora' || commandMuteTier(chatKey)) return false;
+    const group = chatKey.slice(6);
+    const id = boundOwner(group);
+    if (!id || !ownerMessage(entry, id) || !validGroup(bot, group, id)) return false;
+    const { mode, duration } = policy();
+    if (mode === 'owner') return true;
+    const window = this.windows.get(chatKey);
+    return mode === 'window' && window?.last > 0 && window.id === id && window.self === bot.selfId
+      && window.scope === bot.allowedGroupIds && Date.now() < window.last + duration;
+  }
+}
+
+export async function groupGrant(bot, group, entries, autonomous = false, turns = null) {
+  const id = boundOwner(group, autonomous);
+  if (!id || !validGroup(bot, group, id)) return null;
+  const self = bot.selfId, scope = bot.allowedGroupIds, key = 'group:' + group;
+  const direct = entries.some(m => m.atMe === true);
+  const { mode, duration } = policy();
+  if (autonomous) {
+    if (entries.length || !getConfig().proactive?.enabled || commandMuteTier(key)) return null;
+  } else {
+    if (!entries.length || !entries.every(m => ownerMessage(m, id))) {
+      turns?.windows.delete(key);
+      return null;
+    }
+    if (!direct && !turns?.accepts(bot, key, entries[0])) return null;
+  }
+  const timed = turns && !autonomous && mode === 'window' && !commandMuteTier(key);
+  const window = timed && (direct ? { id, self, scope, last: 0 } : turns.windows.get(key));
+  if (timed && direct) turns.windows.set(key, window);
+  const members = await bot.getGroupMemberList(group).catch(() => []);
+  if (bot.selfId !== self || scope !== bot.allowedGroupIds || !validGroup(bot, group, id)
+    || boundOwner(group, autonomous) !== id || !members.some(m => m.user_id === id)) {
+    turns?.windows.delete(key);
+    return null;
+  }
+  if (timed) {
+    if (turns.windows.get(key) !== window || (!direct && !turns.accepts(bot, key, entries[0]))) return null;
+    window.last = Date.now();
+  }
+  const current = () => {
+    if (bot.selfId !== self || bot.allowedGroupIds !== scope || !validGroup(bot, group, id)
+      || boundOwner(group, autonomous) !== id) return false;
+    if (autonomous) return getConfig().proactive?.enabled === true && !commandMuteTier(key);
+    if (!direct && (policy().mode !== mode || commandMuteTier(key))) return false;
+    if (!timed) return true;
+    return turns.windows.get(key) === window
+      && Date.now() < window.last + Math.min(duration, policy().duration);
+  };
+  if (!current()) return null;
+  const grant = Object.freeze({ group, id, self, autonomous, direct, current });
+  grants.add(grant);
+  return grant;
+}
+
+export function idleTextAllowed(grant) {
+  return grants.has(grant) && grant.autonomous && grant.current() && getConfig().fish?.idleText === true;
 }
 
 export function personalAccess(cfg, ctx) {
@@ -59,11 +123,11 @@ export function personalAccess(cfg, ctx) {
     if (!binding) return { ok: false, reason: '群模式需要指定群 ID，主人须与已启用的主人识别插件中唯一的 24 位账号 ID 一致。' };
     if (!ctx?.kind) return { ok: true };
     const grant = ctx.fishGrant;
-    if (ctx.kind !== 'group' || !grants.has(grant) || grant.id !== id || grant.group !== binding.group
+    if (ctx.kind !== 'group' || !grants.has(grant) || !grant.current() || grant.id !== id || grant.group !== binding.group
       || ctx.chatId !== grant.group || ctx.chatKey !== 'group:' + grant.group
       || (ctx.platform || ctx.onebot?.platform) !== 'fiora'
       || (grant.autonomous && (cfg.allowAutonomous !== true || !getConfig().proactive?.enabled))) {
-      return { ok: false, reason: '仅限指定群内主人本人单独 @ 机器人。' };
+      return { ok: false, reason: '仅限专属群中符合授权方式的主人本人。' };
     }
     return { ok: true };
   }

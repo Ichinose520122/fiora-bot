@@ -287,9 +287,10 @@ export class ChatStore {
     return st.messages.filter((m) => !m.read && !m.self).slice(0, Math.max(1, Number(limit) || 3));
   }
 
-  recent(chatKey, { limit = 80, offset = 0, includeSelf = true } = {}) {
+  recent(chatKey, { limit = 80, offset = 0, includeSelf = true, owner = null } = {}) {
     const st = this.#state(chatKey);
-    const all = includeSelf ? st.messages : st.messages.filter((m) => !m.self);
+    const all = owner ? st.messages.filter(m => m.senderId === owner && !m.self && !m.recalled && !m.reply && !m.isPoke)
+      : includeSelf ? st.messages : st.messages.filter((m) => !m.self);
     // offset = 跳过最近 N 条（用于工具翻页）。只读，绝不能修改 st.messages！
     const start = Math.max(0, all.length - Math.max(0, Number(offset) || 0));
     return all.slice(0, start).slice(-Math.max(1, Number(limit) || 1));

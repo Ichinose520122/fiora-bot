@@ -255,6 +255,7 @@ export function createApp({ log = console.log } = {}) {
     const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
     const senderName = String(event.sender?.card || event.sender?.nickname || senderId || '');
 
+    if (isFiora && kind === 'group') orchestrator.ownerTurns.observe(chatKey, senderId);
     // 屏蔽名单：被屏蔽群员的消息直接丢弃 —— 不存档、不触发会话、不进提示词背景。
     // 放在最前面：连合并转发展开这种网络请求都不值得为它做。
     // 两道屏蔽：全局（所有群+私聊）优先，其次按群。

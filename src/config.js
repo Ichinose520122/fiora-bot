@@ -225,6 +225,8 @@ export const DEFAULT_CONFIG = {
     // 0 = 关闭去重。默认 8000（8 秒）。
     dedupeWindowMs: 8000
   },
+  // 老部署维持逐次提及。主人对话授权只存于当前连接。
+  fish: { groupMode: 'mention', windowMinutes: 5, idleText: false },
   // 主动开话题（可选）
   proactive: {
     enabled: false,

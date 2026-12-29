@@ -118,9 +118,33 @@ test('actual console scripts render Fiora sessions, archives and memory edit for
     w.fetch = (url, options) => fetch(new URL(url, origin), options);
     Object.assign(w, await import('../src/tier-slider.js'));
     w.matchPriceTable = () => null;
-    for (const name of ['00-core', '01-boot', '02-sse-sessions', '04-archive-usage', '05-memory-settings', '06-settings-render', '07-settings-events', '08-modals']) {
+    for (const name of ['00-core', '01-boot', '02-sse-sessions', '04-archive-usage', '05-memory-settings', '06-settings-render', '07-settings-events', '08-modals', '09-community']) {
       vm.runInContext(fs.readFileSync(new URL(`../ui/app/${name}.js`, import.meta.url), 'utf8'), dom.getInternalVMContext(), { filename: name });
     }
+    const config = getConfig();
+    vm.runInContext("state.settingsSection = 'chat'", dom.getInternalVMContext());
+    w.__testConfig = config;
+    vm.runInContext("state.config = window.__testConfig", dom.getInternalVMContext());
+    const form = w.document.querySelector('#settings-form');
+    form.innerHTML = w.renderChatSection(config);
+    assert.equal(form.querySelector('#cfg-fish-mode').value, 'mention');
+    form.querySelector('#cfg-fish-mode').value = 'window';
+    form.querySelector('#cfg-fish-minutes').value = '7';
+    form.querySelector('#cfg-fish-text').checked = true;
+    form.querySelector('#cfg-pro-prob').value = '0';
+    const originalFetch = w.fetch;
+    let saved;
+    w.fetch = async (url, opts) => {
+      saved = JSON.parse(opts.body);
+      return Response.json({ config: { ...config, ...saved } });
+    };
+    await w.saveConfig({ quiet: true });
+    assert.deepEqual(saved.fish, { groupMode: 'window', windowMinutes: 7, idleText: true });
+    assert.equal(saved.proactive.probability, 0);
+    form.innerHTML = w.renderChatSection({ ...config, ...saved });
+    assert.equal(form.querySelector('#cfg-fish-mode').value, 'window');
+    assert.equal(form.querySelector('#cfg-fish-text').checked, true);
+    w.fetch = originalFetch;
     await w.loadChats();
     await w.selectChat(key);
     assert.match(w.document.querySelector('#chat-items').textContent, /测试放映室/);

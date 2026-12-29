@@ -925,6 +925,28 @@ return `
     })}
 
     ${fold({
+      id: 'card-fish-permissions',
+      icon: '🐳',
+      title: '主人对话与自主发送',
+      sub: 'Fiora 专属群 · 日记、寄信、换装',
+      body: `
+      <div class="field-row">
+        <div class="field"><label for="cfg-fish-mode">主人调用技能</label>
+          <select id="cfg-fish-mode">
+            <option value="mention">每次都需要 @</option>
+            <option value="window" ${c.fish?.groupMode === 'window' ? 'selected' : ''}>@ 后连续对话</option>
+            <option value="owner" ${c.fish?.groupMode === 'owner' ? 'selected' : ''}>专属群主人免 @</option>
+          </select></div>
+        <div class="field"><label for="cfg-fish-minutes">连续对话有效期（分钟）</label>
+          <input type="number" id="cfg-fish-minutes" min="1" max="60" step="1" value="${esc(c.fish?.windowMinutes ?? 5)}" /></div>
+      </div>
+      <div class="hint">仅限已绑定的主人和专属群。连续对话从主人 @ 开始，每次主人单独发言后重新计时。其他人发言、重连或超时后需要重新 @。</div>
+      <div class="checkbox-row"><input type="checkbox" id="cfg-fish-text" ${c.fish?.idleText === true ? 'checked' : ''} />
+        <label for="cfg-fish-text">允许小鱼在自主创作时向专属群发文字</label></div>
+      <div class="hint">需要开启「主动开话题」。每次创作可发一条短消息，也可保持安静。仅影响自主创作，普通聊天仍按原设置运行。自主写日记、寄信、换装分别在对应技能的齿轮里调整。</div>`
+    })}
+
+    ${fold({
       id: 'card-proactive',
       icon: '💬',
       title: '主动开话题',
@@ -1140,7 +1162,9 @@ function renderSkillSettingsModal(skill) {
   if (!allKeys.length) return { error: '这个技能没有可配置项' };
 
   const fieldHtml = (key) => {
-    const d = schema[key] || {};
+    const d = key === 'groupId' && ['whale-journal', 'fish-mail', 'fish-profile'].includes(skillId)
+      ? { ...schema[key], description: '留空使用私聊。填写 24 位专属群 ID 后，在「聊天设置 → 主人对话与自主发送」调整提及方式。' }
+      : schema[key] || {};
     const v = values[key] ?? d.default ?? '';
     const label = esc(d.label || key);
     const hint = d.description ? `<div class="hint">${esc(d.description)}</div>` : '';

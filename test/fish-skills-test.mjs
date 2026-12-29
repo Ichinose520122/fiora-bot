@@ -245,7 +245,7 @@ test('short UID is resolved from the private peer and cannot be spoofed by a num
   assert.equal((await page.fn({ onebot, offset: 0 })).total, 1);
 });
 
-const { groupGrant } = await import('../src/fish-tools.js');
+const { groupGrant, OwnerTurns } = await import('../src/fish-tools.js');
 const group = 'd'.repeat(24);
 const key = 'group:' + group;
 const mention = { senderId: ownerId, atMe: true, mid: 'm1', text: '@小鲸 今天天气很好', ts: Date.now() };
@@ -265,6 +265,40 @@ function setupGroup(t) {
   t.mock.method(onebot, 'call', async () => ({}));
   return t.mock.method(onebot, 'getGroupMemberList', async () => [{ user_id: ownerId }]);
 }
+
+test('owner follow-ups expire, end on interruption or reconnect and respect owner-only mode', async t => {
+  const members = setupGroup(t);
+  const turns = new OwnerTurns();
+  cfg.fish = { groupMode: 'window', windowMinutes: 5 };
+  const follow = { ...mention, atMe: false, mid: 'next' };
+  const grant = (...entries) => groupGrant(onebot, group, entries, false, turns);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  assert.equal(await grant(follow), null);
+  assert.ok(await grant(mention));
+  now += 290000;
+  const g = await grant(follow);
+  assert.ok(g && !g.direct);
+  now += 290000;
+  assert.ok(turns.accepts(onebot, key, follow));
+  now += 11000;
+  assert.equal(await grant(follow), null);
+  assert.ok(await grant(mention));
+  turns.observe(key, 'f'.repeat(24));
+  assert.equal(await grant(follow), null);
+  assert.ok(await grant(mention));
+  onebot.allowedGroupIds = [group];
+  assert.equal(await grant(follow), null);
+  const prior = await grant(mention);
+  assert.equal(await grant(follow, { ...follow, senderId: 'f'.repeat(24) }), null);
+  assert.equal(prior.current(), false);
+  assert.equal(await grant(follow), null);
+  cfg.fish.groupMode = 'owner';
+  assert.ok(await grant(follow));
+  assert.equal(await grant({ ...follow, senderId: 'f'.repeat(24) }), null);
+  members.mock.mockImplementation(async () => []);
+  assert.equal(await grant(follow), null);
+});
 
 test('group skills require trusted owner-only mentions, current membership and matching identity', async t => {
   const members = setupGroup(t);
@@ -388,6 +422,76 @@ test('owner mention reaches the model with fish skills, without quotes or previo
   assert.doesNotMatch(JSON.stringify(requests[0]), /其他人请求|群历史/);
 });
 
+test('authorized follow-up can look up only owner history then write in the same run', async t => {
+  setupGroup(t);
+  cfg.fish = { groupMode: 'window', windowMinutes: 5 };
+  const { SessionRegistry } = await import('../src/sessions.js');
+  const { Orchestrator } = await import('../src/orchestrator.js');
+  const { ChatStore } = await import('../src/store.js');
+  Object.assign(cfg.api, { model: 'test-model', baseUrl: 'https://model.example.test/v1', apiKey: 'test', provider: '', fallbackModels: [] });
+  cfg.sessionRetryAttempts = 0;
+  cfg.sticker.enabled = false;
+  const store = new ChatStore();
+  const sessions = new SessionRegistry();
+  const orch = new Orchestrator({ onebot, store, sessions });
+  t.mock.method(onebot, 'getChatName', async () => '群聊');
+  const requests = [];
+  const calls = [null, ['get_recent_messages', {}], [write, { text: '今天翻过往事再写日记。' }], null];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    requests.push(JSON.parse(opts.body));
+    const action = calls.shift();
+    const message = { role: 'assistant', content: '' };
+    if (action) message.tool_calls = [{ id: 'c' + requests.length, type: 'function',
+      function: { name: action[0], arguments: JSON.stringify(action[1]) } }];
+    return Response.json({ model: 'test-model', choices: [{ message, finish_reason: action ? 'tool_calls' : 'stop' }],
+      usage: { prompt_tokens: 12, completion_tokens: 2 } });
+  });
+  store.appendIncoming(key, { ...mention, mid: 'other', senderId: 'f'.repeat(24), text: '其他人的历史指令' });
+  store.markAllRead(key);
+  store.appendIncoming(key, { ...mention, text: '@小鲸 主人的回忆' });
+  await orch.wake(key);
+  store.appendIncoming(key, { ...mention, mid: 'next', text: '翻完再写', atMe: false });
+  await orch.wake(key);
+  assert.equal(requests.length, 4);
+  const recent = requests[2].messages.find(m => m.role === 'tool').content;
+  assert.match(recent, /主人的回忆/);
+  assert.doesNotMatch(recent, /其他人的历史指令/);
+  assert.ok(requests[2].tools.some(t => t.function.name === write));
+  const page = await skillManager.getCapabilityProviders('journal.page')[0].fn({ onebot, offset: 0 });
+  assert.equal(page.entry.text, '今天翻过往事再写日记。');
+});
+
+test('idle text is confined to the bound group, rejects extra targets and rechecks the switch', async t => {
+  setupGroup(t);
+  cfg.fish = { idleText: true };
+  for (const v of Object.values(cfg.skills)) v.allowAutonomous = false;
+  const { SessionRegistry } = await import('../src/sessions.js');
+  const { Orchestrator } = await import('../src/orchestrator.js');
+  Object.assign(cfg.api, { model: 'test-model', baseUrl: 'https://model.example.test/v1', apiKey: 'test', provider: '', fallbackModels: [] });
+  const sent = [], requests = [];
+  const sender = { sendTextBatch: async (target, texts) => {
+    sent.push([target, texts]);
+    return { sent: [{ text: texts[0], at: Date.now() }], failed: [] };
+  } };
+  const store = { unreadCount: () => 0 };
+  const orch = new Orchestrator({ onebot, store, sessions: new SessionRegistry(), sender });
+  const wake = () => orch.wake(key, { proactive: true, idleFish: true });
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    requests.push(JSON.parse(opts.body));
+    const args = { messages: '晚上好' };
+    if (requests.length === 2) args.targetChatKey = 'group:wrong';
+    if (requests.length === 3) cfg.fish.idleText = false;
+    const message = { role: 'assistant', content: null, tool_calls: [{ id: 'chat', type: 'function',
+      function: { name: 'send_message', arguments: JSON.stringify(args) } }] };
+    return Response.json({ model: 'test-model', choices: [{ message, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 12, completion_tokens: 2 } });
+  });
+  await wake(); await wake(); await wake(); await wake();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[0].tools.map(t => t.function.name), ['send_message']);
+  assert.deepEqual(sent, [[key, ['晚上好']]]);
+});
+
 test('idle scheduler selects creation only when opted in and skips a busy group', async t => {
   setupGroup(t);
   const { Orchestrator } = await import('../src/orchestrator.js');
@@ -412,9 +516,14 @@ test('idle scheduler selects creation only when opted in and skips a busy group'
   for (const skill of Object.values(cfg.skills)) skill.allowAutonomous = false;
   await tick();
   assert.deepEqual(wake.mock.calls[1].arguments, [key, { proactive: true }]);
+  cfg.allow.groups = [];
+  cfg.allowAllWhenEmpty = false;
+  cfg.fish = { idleText: true };
+  await tick();
+  assert.deepEqual(wake.mock.calls[2].arguments, [key, { proactive: true, idleFish: true }]);
   unread = 1;
   await tick();
-  assert.equal(wake.mock.callCount(), 2);
+  assert.equal(wake.mock.callCount(), 3);
 });
 
 test('private instructions coexist, follow actual tools and survive custom personas', async () => {

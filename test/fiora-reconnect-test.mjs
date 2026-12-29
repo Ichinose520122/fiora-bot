@@ -208,3 +208,28 @@ test('Fiora mentions preserve original text exactly and reject alias prefixes an
     assert.equal(marks.some(m => m.qq === client.selfId), i % 2 === 0);
   }
 });
+
+for (const expired of [true, false]) {
+  test('HTTP 403 ' + (expired ? 'resets only the explicit expired cursor' : 'preserves the cursor on denied access'), async t => {
+    const cursors = [];
+    const { client, logs } = await fixture(t, true, (req, res) => {
+      const cursor = new URL(req.url, 'http://localhost').searchParams.get('cursor');
+      cursors.push(cursor);
+      res.setHeader('Content-Type', 'application/json');
+      if (cursors.length === 2) return res.writeHead(403).end(JSON.stringify({ error: expired ? '游标已失效，请重新同步' : '群聊未授权' }));
+      res.end(JSON.stringify({ cursor: cursors.length === 1 ? 'old' : 'renewed', events: [], hasMore: false }));
+    });
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fiora-403-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    client.eventCheckpointFile = path.join(directory, 'cursor.json');
+    await client.connect();
+    await until(() => fs.existsSync(client.eventCheckpointFile));
+    await client.reconnect();
+    await until(() => expired ? cursors.length === 3 : logs.some(l => l.includes('HTTP 403')));
+    if (!expired) await client.reconnect();
+    await until(() => cursors.length === 3);
+    await until(() => JSON.parse(fs.readFileSync(client.eventCheckpointFile, 'utf8')).cursor === 'renewed');
+    assert.deepEqual(cursors, [null, 'old', expired ? null : 'old']);
+    assert.equal(logs.some(l => l.includes('断线缺口')), expired);
+  });
+}

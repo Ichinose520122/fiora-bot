@@ -1025,6 +1025,7 @@ export function createRoutes(deps) {
       handler: async ({ req, res, json }) => {
         const patch = await readBody(req);
         const next = updateConfig(patch);
+        if (patch.fish || patch.skills || patch.allow || patch.deny) orchestrator.ownerTurns?.windows.clear();
         store.setMaxPerChat(next.store?.maxMessagesPerChat ?? 0);
         sessions?.setKeepFiles?.(next.store?.keepSessionFiles ?? 0);
         if (next.proactive?.enabled) orchestrator.startProactiveLoop(); else orchestrator.stopProactiveLoop();
