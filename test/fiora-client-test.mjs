@@ -31,7 +31,8 @@ test('FioraClient connects via WebSocket, initializes identity, receives and sen
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
     assert.equal(url.pathname, '/api/bot/v1/ws');
-    assert.equal(url.searchParams.get('token'), 'test_token');
+    assert.equal(url.searchParams.has('token'), false);
+    assert.equal(req.headers.authorization, 'Bearer test_token');
     assert.equal(req.headers['x-fiora-bot-platform'], process.platform);
     assert.equal(req.headers['x-fiora-bot-runtime'], process.env.FIORA_BOT_RUNTIME === 'docker' ? 'docker' : 'native');
     wss.handleUpgrade(req, socket, head, (ws) => {

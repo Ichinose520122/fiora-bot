@@ -417,6 +417,10 @@ export async function segmentsToText(segments, { resolveReply = null, resolveAtN
     switch (seg?.type) {
       case 'text': out.push(d.text ?? ''); break;
       case 'at': {
+        if (onebot?.platform === 'fiora' && d.inlineFiora === true) {
+          onAt?.({ qq: String(d.qq), text: d.text });
+          break;
+        }
         if (d.qq === 'all') {
           out.push('@全体成员');
           try { onAt?.({ qq: 'all', text: '@全体成员' }); } catch { /* 收集器不阻断渲染 */ }
@@ -486,7 +490,8 @@ export function extractMediaFromSegments(segments) {
     if (!seg || typeof seg !== 'object') continue;
     const d = seg.data ?? {};
     if (seg.type === 'image') {
-      media.push({ kind: 'image', file: String(d.file ?? ''), url: String(d.url ?? ''), summary: String(d.summary ?? '') });
+      media.push({ kind: 'image', file: String(d.file ?? ''), url: String(d.url ?? ''), summary: String(d.summary ?? ''),
+        ...(d.width > 0 && d.height > 0 ? { width: Number(d.width), height: Number(d.height) } : {}) });
     } else if (seg.type === 'video') {
       // 视频段：提取文件定位信息（供 read_video 工具读取）
       media.push({ kind: 'video', file: String(d.file ?? ''), url: String(d.url ?? ''), path: String(d.path ?? '') });

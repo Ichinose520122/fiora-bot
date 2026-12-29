@@ -179,6 +179,7 @@ export function createApp({ log = console.log } = {}) {
         url: cfg.fiora?.url || process.env.FIORA_URL,
         apiKey: cfg.fiora?.apiKey || process.env.FIORA_BOT_KEY,
         eventCheckpointFile: path.join(DATA_DIR, 'fiora-event-cursor.json'),
+        mentionAliases: () => [getConfig().persona?.botName, getConfig().persona?.selfNickname],
         onEvent: handleOneBotEvent,
         log
       })
@@ -283,7 +284,7 @@ export function createApp({ log = console.log } = {}) {
     // res_id（转发卡片里那个 id）会过期，报 "payload is empty"。
     // 媒体里的 url 此时是新鲜的，一并收进 media（取图/金句都能用）。
     // 展开失败时占位符留在存档里，模型可用 read_forward 工具稍后重试。
-    if (segments && (text.includes('[合并转发') || text.includes('[转发消息')) && event.message_id != null) {
+    if (!isFiora && segments && (text.includes('[合并转发') || text.includes('[转发消息')) && event.message_id != null) {
       try {
         const r = await onebot.call('get_forward_msg', { message_id: Number(event.message_id) });
         const nodes = Array.isArray(r?.messages) ? r.messages : (Array.isArray(r?.data?.messages) ? r.data.messages : []);
@@ -310,7 +311,7 @@ export function createApp({ log = console.log } = {}) {
     const selfIdNow = onebot.selfId || '';
     const atMe = atMarks.length
       ? atMarks.some((m) => m.qq !== 'all' && selfIdNow && String(m.qq) === String(selfIdNow))
-      : isAtMe(text, {
+      : !isFiora && isAtMe(text, {
         selfId: selfIdNow,
         selfNickname: onebot.selfNickname,
         botName: getConfig().persona?.botName || ''

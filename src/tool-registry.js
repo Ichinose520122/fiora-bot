@@ -1,3 +1,4 @@
+import { supportsTool } from './platforms/fiora/capabilities.js';
 // 工具注册表：每个工具是一个可插拔的模块。
 // 新增工具只需调用 registerTool()，无需改其他代码。
 //
@@ -148,6 +149,11 @@ export function getToolAvailability(toolId, context = {}) {
   } = context;
 
   const deny = (code, reason) => ({ id: def.id, enabled: false, code, reason, skillId: def.skillId ?? null });
+
+  if ((runtimeContext.platform || runtimeContext.onebot?.platform) === 'fiora'
+    && !supportsTool(def, runtimeContext.platformCapabilities)) {
+    return deny('platform-unsupported', '当前 Fiora 接口不支持该操作');
+  }
 
   // 1) 全局开关
   if (toolsCfg.enabled === false) {

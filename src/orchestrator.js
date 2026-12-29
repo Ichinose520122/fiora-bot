@@ -1,3 +1,4 @@
+import { platformPersona } from './platforms/fiora/capabilities.js';
 // 编排器：事件驱动的"无状态运行"核心。
 //
 // 流程（对应需求）：
@@ -13,7 +14,7 @@ import { allowed, getConfig, storeConfigForChat, personaForChat } from './config
 import { vendorOfConfig } from './model-prices.js';
 import { randInt } from './util.js';
 import { buildSystemPrompt, buildTriggerBlock, buildUserPrompt, resolveContextTier } from './prompt.js';
-import { groupBinding, groupGrant } from './fish-tools.js';
+import { groupBinding, groupGrant, fishGuide, fishSkills, personalToolSchema } from './fish-tools.js';
 import { chatCompletion, chatCompletionWithRetry, addUsage, isRetryableError } from './llm.js';
 import { buildToolDefs, toOpenAiTools, executeTool } from './tools.js';
 import { modelImageVerdict } from './vision-scan.js';
@@ -166,6 +167,18 @@ export class Orchestrator {
    * 与 contextLimit 对不上账）。窗口只是聚批，不是判定窗口。
    */
   onIncoming(chatKey, entry = null) {
+    // 同步入站判断，避免等待插件期间打乱消息批次。未提供此能力的旧插件照常运行。
+    if (entry) {
+      const input = { chatKey, entry, selfId: this.onebot.selfId, platform: this.onebot.platform };
+      for (const { fn, skillId } of skillManager.getCapabilityProviders('message.incoming-guard', input)) {
+        try {
+          if (fn(input)?.skip !== true) continue;
+          this.store.markEntryRead(chatKey, entry.id);
+          this.emit('chat-update', chatKey);
+          return;
+        } catch (error) { skillManager.recordError(skillId, error); }
+      }
+    }
     if (this.paused || this.aborted) return;
     // 运行中 / 倒计时中：消息保持未读（不判定、不重置），由会话结束的
     // drain 路径补判定（见 wake 末尾的 drain 注释）。
@@ -788,6 +801,8 @@ export class Orchestrator {
     const skillContext = {
       fishGrant,
       platform: this.onebot.platform,
+      platformCapabilities: this.onebot.capabilities,
+      allowPrivate: this.onebot.allowPrivate,
       selfNickname: this.onebot.selfNickname,
       allowProfile: this.onebot.allowProfile,
       chatUid: kind === 'private' ? this.onebot.privateUid?.(chatId) : undefined,
@@ -837,6 +852,31 @@ export class Orchestrator {
       skillManager.recordError('owner-identity', error);
     }
 
+    // ── 工具集过滤：唯一口径 ──
+    // 以前这里手写五层条件，加 Skill 后如果继续手写就会变成六层、两处各判一半。
+    // 现在统一交给 getToolAvailability()，并把不可用原因写进会话（UI 可解释）。
+    const availability = new Map();
+    const toolDefs = this.toolDefs.filter((d) => {
+      const st = getToolAvailability(d.id, {
+        skills: skillManager,
+        toolsCfg,
+        visionEnabled,
+        searchEnabled,
+        runtimeContext: skillContext
+      });
+      availability.set(d.id, st);
+      return st.enabled;
+    });
+    // 排障面板：本次因为什么原因少了哪些工具
+    const excluded = [...availability.entries()]
+      .filter(([, st]) => !st.enabled)
+      .map(([id, st]) => ({ id, code: st.code, reason: st.reason }));
+    session.excludedTools = excluded;
+    const openAiTools = toOpenAiTools(toolDefs.map(personalToolSchema));
+
+    skillContext.toolIds = toolDefs.map(d => d.id);
+    const hasPersonalTools = toolDefs.some(d => fishSkills.has(d.skillId));
+
     // 组装提示词（无 LLM 历史）
     // 人设优先级（逐层收窄，命中即用）：
     //   1. 主人专属人设（owner-identity Skill 判定"主人在叫你"）
@@ -844,19 +884,21 @@ export class Orchestrator {
     //   3. 全局人设（cfg.persona）
     // 名字（botName/selfNickname）在任何层都保持全局值 —— 那是账号身份，
     // 换了会和 @ 判定对不上（personaForChat 在结构上就不允许覆盖这两个字段）。
+    const persona = platformPersona(ownerPersona || personaForChat(chatKey), skillContext.platform);
     const systemPrompt = buildSystemPrompt({
       skillContext,
-      persona: ownerPersona || personaForChat(chatKey),
+      persona,
       extraSections: ownerRules
-        ? [{ id: 'owner-rules-run', title: '', priority: 72, content: ownerRules }]
+        ? [{ id: 'owner-rules-run', title: '', priority: 72, content: skillContext.platform === 'fiora' ? ownerRules.replaceAll('(QQ:', '(ID:') : ownerRules }]
         : []
     });
     // 授权轮只带主人当前发言，避免群历史和引用中的请求借用权限。
     const userPrompt = fishGrant ? [
-      '【群聊 · 主人本轮直接提及你】你可以根据自己此刻的心情决定是否画画、写日记、寄信或换装，无需等待主人下指令。不要公开信件、收件地址、日记原文或账号标识。',
+      persona.roleText || '',
+      '【群聊 · 主人本轮直接提及你】只使用本轮实际提供的工具。需要处理私人事务时，先完成对应操作，再发送回复。不要公开信件、收件地址、日记原文或账号标识。',
       buildTriggerBlock(triggerEntries.map(m => ({ ...m, reply: null })), { selfNickname, kind, chatId })
     ].join('\n') : buildUserPrompt({
-      chatKey, kind, chatId, chatName,
+      chatKey, kind, chatId, chatName, persona,
       triggerEntries,
       store: this.store,
       memory: this.memory,
@@ -918,28 +960,6 @@ export class Orchestrator {
     // JSON 模式需要看到输入给模型的完整 messages（去工具之前）
     session.inputMessages = structuredClone(messages.map((m) => ({ role: m.role, content: m.content })));
     this.sessions.update(session.id);
-
-    // ── 工具集过滤：唯一口径 ──
-    // 以前这里手写五层条件，加 Skill 后如果继续手写就会变成六层、两处各判一半。
-    // 现在统一交给 getToolAvailability()，并把不可用原因写进会话（UI 可解释）。
-    const availability = new Map();
-    const toolDefs = this.toolDefs.filter((d) => {
-      const st = getToolAvailability(d.id, {
-        skills: skillManager,
-        toolsCfg,
-        visionEnabled,
-        searchEnabled,
-        runtimeContext: skillContext
-      });
-      availability.set(d.id, st);
-      return st.enabled;
-    });
-    // 排障面板：本次因为什么原因少了哪些工具
-    const excluded = [...availability.entries()]
-      .filter(([, st]) => !st.enabled)
-      .map(([id, st]) => ({ id, code: st.code, reason: st.reason }));
-    session.excludedTools = excluded;
-    const openAiTools = toOpenAiTools(toolDefs);
 
     const ctx = {
       signal: abortSignal,
@@ -1025,7 +1045,7 @@ export class Orchestrator {
       // 没有这个提醒时，模型常把轮次花在搜索/看图上，循环一断消息就丢了。
       // 已发出过消息则不打扰（模型可能只是收尾查询，别催它重复发言）。
       const roundsLeft = maxRounds - round;
-      if (roundsLeft <= 3 && roundsLeft > 0 && session.sent.length === 0
+      if (!hasPersonalTools && roundsLeft <= 3 && roundsLeft > 0 && session.sent.length === 0
           && messages[messages.length - 1]?.role !== 'system') {
         messages.push({
           role: 'user',
@@ -1171,7 +1191,7 @@ export class Orchestrator {
         // 模型读入其他工具的数据后，不再让返回的群消息、记忆或网页借用主人权限。
         if (ctx.fishGrant) {
           const def = toolDefs.find(d => d.id === name || d.name === name);
-          if (!['whale-journal', 'fish-mail', 'fish-profile'].includes(def?.skillId)
+          if (!fishSkills.has(def?.skillId)
             && !['send_message', 'send_sticker', 'finish'].includes(def?.id)) ctx.fishGrant = null;
         }
         if (name === 'web_search' || name === 'web_fetch') webSearchCount += 1;
@@ -1401,19 +1421,19 @@ export class Orchestrator {
   async #createFreely(session, { chatKey, chatId, fishGrant, signal }) {
     const cfg = getConfig();
     const skillContext = { kind: 'group', chatKey, chatId, fishGrant, platform: 'fiora',
-      proactive: true, allowProfile: this.onebot.allowProfile };
+      proactive: true, allowProfile: this.onebot.allowProfile, platformCapabilities: this.onebot.capabilities };
     const draw = 'whale-journal__draw_image';
     const choices = new Set([draw, 'whale-journal__journal_write', 'fish-mail__send_email', 'fish-profile__update_profile']);
     const ready = id => !this.paused && !this.aborted && !signal.aborted && !this.store.unreadCount(chatKey)
       && getToolAvailability(id, { skills: skillManager, toolsCfg: getConfig().tools,
         runtimeContext: skillContext }).enabled;
-    const persona = personaForChat(chatKey);
+    const persona = platformPersona(personaForChat(chatKey), skillContext.platform);
     session.model = cfg.api.model;
     session.vendor = vendorOfConfig(cfg);
     session.systemPrompt = [
       persona.roleText || persona.botName,
-      '现在是你自己的闲暇时间。没有人给你指令，你可以自由决定画一幅画发给群友、记下此刻心情、给固定的主人寄一封私人信件、换装，也可以安静结束。只做自己想做的事，不编造经历、不公开隐私、不冒充别人。',
-      '只能使用所列工具。每次最多调用一个。想把画附在日记或信里，或用作头像，可以先画一张 draft，再用返回的 imageId 完成一次操作。chat 会直接把画发到群里。没有工具调用则安静结束。'
+      '现在是你自己的闲暇时间。只做自己想做的事，不编造经历、不公开隐私、不冒充别人。每次最多调用一个工具，可以安静结束。草稿之后最多再操作一次。',
+      fishGuide(this.toolDefs.filter(d => choices.has(d.id) && ready(d.id)).map(d => d.id), 'group')
     ].filter(Boolean).join('\n');
     session.userPrompt = '现在是' + new Date().toLocaleString('zh-CN') + '。';
     session.promptChars = session.systemPrompt.length + session.userPrompt.length;
@@ -1422,7 +1442,7 @@ export class Orchestrator {
     for (let round = 1; round <= 2; round++) {
       const defs = this.toolDefs.filter(d => choices.has(d.id) && ready(d.id));
       if (!defs.length) return;
-      const response = await chatCompletionWithRetry({ messages, tools: toOpenAiTools(defs), signal, skillContext });
+      const response = await chatCompletionWithRetry({ messages, tools: toOpenAiTools(defs.map(personalToolSchema)), signal, skillContext });
       session.rounds = round;
       session.model = response.model || session.model;
       if (response._usedApi) session.vendor = vendorOfConfig({ api: response._usedApi, providers: cfg.providers });
@@ -1493,6 +1513,7 @@ export class Orchestrator {
       const [kind, id] = chatKey.split(':');
       if (kind === 'group') {
         if (allowGroups.length > 0 ? !allowGroups.includes(id) : !cfg.allowAllWhenEmpty) continue;
+        if (this.onebot.platform === 'fiora' && (!this.onebot.connected || !this.onebot.allowedGroupIds?.includes(id))) continue;
         if (!allowed('group', id, cfg)) continue;
       } else if (kind !== 'private' || !peers.has(id)) continue;
       const meta = this.store.getChatMeta(chatKey);
@@ -1515,6 +1536,8 @@ export class Orchestrator {
    * 查询失败（网络/权限）时返回 false —— 宁可放行让发送时报错，也不误判阻塞正常回复。
    */
   async #checkSelfMuted(chatKey) {
+    // v1 成员目录不返回 QQ 禁言时间戳，实际发送仍由主站校验。
+    if (this.onebot.platform === 'fiora') return false;
     // ── 快路径：问 ban-state Skill「有没有明确通知过被禁言」──
     // Skill 记录的是 OneBot group_ban 通知与发送被拒这两条真实事件，
     // 有记录就是确定的，可以省掉一次 OneBot 查询 + 一整轮 token。

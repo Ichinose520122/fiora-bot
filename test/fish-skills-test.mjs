@@ -374,7 +374,16 @@ test('owner mention reaches the model with fish skills, without quotes or previo
   const orch = new Orchestrator({ onebot, store, sessions });
   await orch.wake(key);
   assert.ok(requests.length);
-  assert.ok(requests[0].tools.some(t => t.function.name === draw));
+  const system = requests[0].messages[0].content;
+  for (const id of [draw, write, read, mail, change]) {
+    assert.ok(requests[0].tools.some(t => t.function.name === id), id);
+    assert.ok(system.includes(id), id);
+  }
+  assert.match(system, /你有独立的邮箱/);
+  assert.match(system, /个人资料公开可见/);
+  assert.match(system, /只记录主人与自己的互动/);
+  const forbidden = /fake-pass|bot@example|me@example|send_poke|read_forward|atUserId|replyToMessageId/;
+  assert.equal(JSON.stringify(requests[0]).match(forbidden)?.[0], undefined);
   assert.match(requests[0].messages.at(-1).content, /今天天气很好/);
   assert.doesNotMatch(JSON.stringify(requests[0]), /其他人请求|群历史/);
 });
@@ -406,4 +415,79 @@ test('idle scheduler selects creation only when opted in and skips a busy group'
   unread = 1;
   await tick();
   assert.equal(wake.mock.callCount(), 2);
+});
+
+test('private instructions coexist, follow actual tools and survive custom personas', async () => {
+  const { buildSystemPrompt } = await import('../src/prompt.js');
+  const ctx = context();
+  const sections = skillManager.getPromptSections(ctx);
+  for (const skill of ['fish-profile', 'fish-mail', 'whale-journal']) {
+    assert.ok(sections.some(s => s.skillId === skill && s.id === 'main'), skill);
+  }
+  const system = buildSystemPrompt({ persona: { systemPromptOverride: 'Hello' }, skillContext: { ...ctx, toolIds: [mail] } });
+  assert.match(system, /fish-mail__send_email/);
+  assert.doesNotMatch(system, /whale-journal__|fish-profile__|个人资料公开可见|只记录主人与自己的互动|send_poke/);
+});
+
+test('real private UID session sends all authorized instructions and can invoke a journal tool with default extensions', async t => {
+  const { SessionRegistry } = await import('../src/sessions.js');
+  const { ChatStore } = await import('../src/store.js');
+  const { MemoryStore } = await import('../src/memory.js');
+  const { Orchestrator } = await import('../src/orchestrator.js');
+  const original = structuredClone(cfg);
+  t.after(() => { Object.assign(cfg, original); onebot.invalidateDirectory(); });
+  for (const name of ['whale-journal', 'fish-mail', 'fish-profile']) cfg.skills[name].ownerId = '12345678';
+  cfg.skills['qq-self'] = { enabled: true };
+  cfg.skills['fish-profile'].allowName = false;
+  Object.assign(cfg.api, { model: 'test-model', baseUrl: 'https://model.example.test/v1', apiKey: 'test', provider: '', fallbackModels: [], maxRounds: 3 });
+  cfg.sessionRetryAttempts = 0;
+  cfg.sticker.enabled = false;
+  const batchKey = 'private:' + ownerId;
+  const store = new ChatStore();
+  const sessions = new SessionRegistry();
+  const orch = new Orchestrator({ onebot, store, sessions, memory: new MemoryStore() });
+  const originalIncoming = Orchestrator.prototype.onIncoming;
+  const loaded = await loadPlugins({ log() {} });
+  assert.deepEqual(loaded.failed, []);
+  orch.refreshToolDefs();
+  assert.equal(Orchestrator.prototype.onIncoming, originalIncoming);
+  assert.equal(skillManager.isActive('qq-self', { platform: 'fiora' }).active, false);
+  assert.equal(skillManager.isActive('qq-self', { platform: 'onebot' }).active, true);
+  const requests = [];
+  onebot.invalidateDirectory();
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    if (String(url).endsWith('/conversations')) return Response.json({ conversations: [
+      { id: ownerId + onebot.selfId, uid: '12345678', type: 'private', name: '本人' }
+    ] });
+    const body = JSON.parse(opts.body);
+    requests.push(body);
+    const message = requests.length === 1
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'write1', type: 'function', function: { name: write, arguments: JSON.stringify({ text: '今天收到一朵花' }) } }] }
+      : { role: 'assistant', content: '' };
+    return Response.json({ model: 'test-model', choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }],
+      usage: { prompt_tokens: 12, completion_tokens: 2 } });
+  });
+  store.appendIncoming(batchKey, { mid: 'a1', senderId: ownerId, senderName: '本人', text: '帮我记一篇日记' });
+  await orch.wake(batchKey);
+  assert.ok(requests.length >= 2, 'model receives a tool result');
+  const payload = requests[0];
+  for (const id of [draw, write, read, mail, change]) {
+    assert.ok(payload.messages[0].content.includes(id), id);
+    assert.ok(payload.tools.some(t => t.function.name === id), id);
+  }
+  const profile = payload.tools.find(t => t.function.name === change).function;
+  assert.deepEqual(Object.keys(profile.parameters.properties).sort(), ['avatarSvg', 'imageId']);
+  assert.ok(getTool(change).parameters.properties.name, 'shared tool registry remains unchanged');
+  const forbidden = /fake-pass|bot@example|me@example|send_poke|read_forward|atUserId|replyToMessageId|qq-self__|不要再调用其它工具/;
+  assert.equal(JSON.stringify(payload).match(forbidden)?.[0], undefined);
+  assert.ok(requests[1].messages.some(m => m.role === 'tool' && m.content.includes('已写入')));
+  const journal = skillManager.getCapabilityProviders('journal.page')[0];
+  assert.equal((await journal.fn({ onebot, offset: 0 })).entry.text, '今天收到一朵花');
+  const contact = 'private:' + 'c'.repeat(24);
+  for (let i = 1; i <= 3; i++) {
+    const entry = store.appendIncoming(contact, { mid: String(i), senderId: 'c'.repeat(24), text: '哈哈' });
+    orch.paused = true;
+    orch.onIncoming(contact, entry);
+  }
+  assert.equal(store.unreadCount(contact), 2);
 });

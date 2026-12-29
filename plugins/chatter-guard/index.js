@@ -6,9 +6,7 @@
 // 在入站处直接不触发会话 = **0 token** ✓ 模型根本不会被叫醒。
 // 靠提示词则每次都要花一轮上下文（约 1.7 万 token）才决定"不回" ✗ 又贵又偶尔手滑。
 //
-// 挂载方式与 `nsfw-guard` / `repeat-echo` 同款：包一层 `Orchestrator.prototype.onIncoming`，
-// 命中就"标已读 + 通知界面 + **不调用原方法**" —— 原方法一跑就会按档位判定甚至排唤醒，
-// 那就挡不住了。补丁放在原型上并用 Symbol 记着，热重载只换判定函数、不会包两层 ✓
+// 通过 message.incoming-guard 在已存档消息进入会话前判断是否需要唤醒。
 //
 // ── 判定的克制之处 ────────────────────────────────────────────────────────
 // **没有**采用"字数太少就算水"这种规则 —— 那会把「在吗」「谢谢」「几点」一起误伤 ✗
@@ -20,12 +18,10 @@
 //
 // ⚠️ 本文件在 resources/app 里，应用自动更新会覆盖；配置在 data/config.json 不受影响。
 
-import { Orchestrator } from '../../src/orchestrator.js';
 import { logger } from '../../src/logger.js';
 import { getConfig } from '../../src/config.js';
 
 const PLUGIN_ID = 'chatter-guard';
-const PATCH_KEY = Symbol.for('qq-agent.chatter-guard.patch');
 
 /** 内置水词表（纯水、没有信息量的）。刻意**不含**「在吗」「谢谢」「好的」这类需要回应的。 */
 const DEFAULT_FILLERS = [
@@ -144,68 +140,19 @@ export function setup(skillApi) { api = skillApi; }
 
 export function available() { return { ok: true }; }
 
-export function activate() {
-  const ok = install();
-  if (ok) logger.info(PLUGIN_ID, '水聊免回已挂载：onIncoming 前置否决（连续水聊即不触发会话，0 token）');
-}
-
-export function deactivate() { uninstall(); }
-export function dispose() { uninstall(); }
-
-/**
- * 装上钩子。幂等：同一个 prototype 上只包一次，热重载只换 handle（与 nsfw-guard 同款）。
- */
-function install() {
-  const proto = Orchestrator?.prototype;
-  if (!proto || typeof proto.onIncoming !== 'function') {
-    logger.warn(PLUGIN_ID, '拿不到 Orchestrator.prototype.onIncoming，水聊免回未挂载（应用版本可能变了）');
-    return false;
-  }
-  let rec = proto[PATCH_KEY];
-  if (!rec) {
-    const original = proto.onIncoming;
-    const wrapped = function onIncoming(chatKey, entry = null) {
-      const cur = proto[PATCH_KEY];
-      if (cur && typeof cur.veto === 'function') {
-        let hit = null;
-        try { hit = cur.veto(this, chatKey, entry); }
-        catch (error) { logger.warn(PLUGIN_ID, `判定失败（本次放行）：${error?.message ?? error}`); }
-        if (hit) {
-          // 复刻核心"未触发"路径：标已读 + 通知界面，然后**不调用原方法**。
-          try {
-            if (typeof this?.store?.markEntryRead === 'function') this.store.markEntryRead(chatKey, entry.id);
-            if (typeof this?.emit === 'function') this.emit('chat-update', chatKey);
-          } catch (error) {
-            logger.warn(PLUGIN_ID, `免回后标已读失败：${error?.message ?? error}`);
-          }
-          stats.suppressed++;
-          stats.lastReason = `${hit.reason}（连着第 ${hit.count} 条）`;
-          stats.lastChat = chatKey;
-          stats.lastAt = Date.now();
-          logger.info(PLUGIN_ID, `${chatKey} 免回：${stats.lastReason} —— 未触发会话`);
-          return;
-        }
-      }
-      return original.call(this, chatKey, entry);
-    };
-    rec = { original, wrapped, veto: null };
-    proto[PATCH_KEY] = rec;
-    proto.onIncoming = wrapped;
-  }
-  rec.veto = veto;
-  return true;
-}
-
-function uninstall() {
-  const proto = Orchestrator?.prototype;
-  const rec = proto?.[PATCH_KEY];
-  if (!rec) return;
-  rec.veto = null;
-  if (proto.onIncoming === rec.wrapped) proto.onIncoming = rec.original;
-  delete proto[PATCH_KEY];
-}
+export function dispose() { streaks.clear(); }
 
 export const providers = {
+  'message.incoming-guard': ({ selfId, chatKey, entry }) => {
+    const hit = veto({ onebot: { selfId } }, chatKey, entry);
+    if (!hit) return null;
+    stats.suppressed++;
+    stats.lastReason = hit.reason + '（连着第 ' + hit.count + ' 条）';
+    stats.lastChat = chatKey;
+    stats.lastAt = Date.now();
+    logger.info(PLUGIN_ID, chatKey + ' 免回：' + stats.lastReason);
+    return { skip: true };
+  },
   [`${PLUGIN_ID}.status`]: () => ({
     enabled: settings().enabled !== false,
     threshold: Math.max(2, Number(settings().threshold) || 3),
@@ -223,4 +170,4 @@ export const providers = {
 };
 
 /** 自测用。 */
-export const internals = { DEFAULT_FILLERS, isMediaOnly, isFiller, waterReason, bumpStreak, streaks, stats, install, uninstall, veto };
+export const internals = { DEFAULT_FILLERS, isMediaOnly, isFiller, waterReason, bumpStreak, streaks, stats, veto };

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // 发送队列：所有对 QQ 的出站消息都经过这里。
 // - 每会话串行（sendChain），真人化间隔（随机区间 + 按字数附加）
 // - 分钟/小时限频（超限直接拒绝，工具会把错误告诉模型）
@@ -47,6 +48,7 @@ export class SendQueue {
     this.onSent = onSent;
     // 回退/降级这类"行为变了但没报错"的事必须留痕，否则排查时看不到曾经降级过
     this.log = typeof log === 'function' ? log : null;
+    this.partialText = new Map();  // 未完成的 Fiora 消息，保留下一段及其请求编号。
     this.chains = new Map();      // chatKey -> enqueue fn
     this.minuteTimes = new Map(); // chatKey -> [ts]
     this.hourTimes = new Map();   // chatKey -> [ts]
@@ -155,32 +157,57 @@ export class SendQueue {
         ? this.onebot.splitText(plain, hardSplitAt)
         : (hardSplitAt > 0 && plain.length > hardSplitAt ? splitForQQ(plain, hardSplitAt) : [plain]);
       // 去重按原消息判断，不能把同一条长消息中内容相同的分段误判为重发。
-      const original = { text: plain, duplicate: null, successes: 0, count: chunks.length };
-      parts.push(...chunks.map((text) => ({ text, original })));
+      const key = this.onebot.platform === 'fiora'
+        ? JSON.stringify([this.onebot.siteUrl, this.onebot.selfId, chatKey, hardSplitAt, plain]) : null;
+      const original = { text: plain, duplicate: null, successes: 0, count: chunks.length, key };
+      chunks.forEach((text, index) => parts.push({ text, original, index }));
     }
     if (!parts.length) throw new Error('消息内容为空');
 
     const chain = this.#chain(chatKey);
     const promises = [];
     for (let i = 0; i < parts.length; i++) {
-      const { text, original } = parts[i];
+      const { text, original, index } = parts[i];
       const isLast = i === parts.length - 1;
       const gap = this.#gap(text, isLast);
       promises.push(chain(async () => {
-        this.#checkRate(chatKey);
-        if (gap > 0) await sleep(gap);
-        // 发送去重：窗口期内 identical 文本跳过（防模型重复调用/超时重试造成的重复发言）
-        if (original.duplicate === null) original.duplicate = this.#isDuplicate(chatKey, original.text);
-        if (original.duplicate) {
-          console.warn(`[sender] 跳过重复消息（${this.#dedupeWindow()}ms 内已发过相同内容）：${String(text).slice(0, 30)}`);
-          return { text, messageId: null, at: formatClockTime(Date.now()), deduped: true };
+        if (original.stopped) return { skipped: true };
+        if (original.duplicate === null) {
+          original.duplicate = this.#isDuplicate(chatKey, original.text);
+          if (original.key) {
+            for (const [key, progress] of this.partialText) {
+              if (progress.until <= Date.now()) this.partialText.delete(key);
+            }
+            original.progress = this.partialText.get(original.key) || { next: 0, requestId: randomUUID() };
+          }
         }
-        const data = await this.onebot.sendText(kind, id, text, {
-          replyToMessageId: i === 0 ? options.replyToMessageId : null, // 引用挂在第一条上：回的就是那条
-          atUserId: i === 0 ? options.atUserId : null
-        });
-        original.successes++;
-        // 部分失败不能把整条原消息记成已发送，否则合法重试会被静默跳过。
+        if (original.duplicate) return { text, messageId: null, at: formatClockTime(Date.now()), deduped: true };
+        const progress = original.progress;
+        if (progress && index < progress.next) return { skipped: true };
+        let data;
+        try {
+          this.#checkRate(chatKey);
+          if (gap > 0) await sleep(gap);
+          data = await this.onebot.sendText(kind, id, text, {
+            replyToMessageId: i === 0 ? options.replyToMessageId : null,
+            atUserId: i === 0 ? options.atUserId : null,
+            ...(progress ? { requestId: progress.requestId } : {})
+          });
+        } catch (error) {
+          if (progress) {
+            original.stopped = true;
+            progress.until = Date.now() + 5 * 60000;
+            this.partialText.set(original.key, progress);
+            if (this.partialText.size > 256) this.partialText.delete(this.partialText.keys().next().value);
+          }
+          throw error;
+        }
+        if (progress) {
+          progress.next++;
+          progress.requestId = randomUUID();
+          if (progress.next === original.count) this.partialText.delete(original.key);
+        }
+        original.successes = progress ? progress.next : original.successes + 1;
         if (original.successes === original.count) this.#markSent(chatKey, original.text);
         const ts = Date.now();
         this.store.appendSelf(chatKey, { text, ts, mid: data?.message_id ?? null });
@@ -194,7 +221,9 @@ export class SendQueue {
     const failed = [];
     for (let i = 0; i < settled.length; i++) {
       const r = settled[i];
-      if (r.status === 'fulfilled') sent.push(r.value);
+      if (r.status === 'fulfilled') {
+        if (!r.value.skipped) sent.push(r.value);
+      }
       // 带上 index 和原文：调用方需要知道"哪一条"失败了（才能重发或告知模型）。
       // 原先 failed 里只有 error，没有任何定位信息。
       else failed.push({ index: i, text: parts[i].text, error: String(r.reason?.message ?? r.reason) });

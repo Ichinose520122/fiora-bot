@@ -1,7 +1,7 @@
 {
   "id": "chatter-guard",
   "name": "水聊免回",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "apiVersion": 1,
   "category": "message",
   "entry": "index.js",
@@ -9,6 +9,7 @@
   "author": "为 QQ Agent 定制",
   "enabledByDefault": true,
   "capabilities": [
+    "message.incoming-guard",
     "chatter-guard.status"
   ],
   "requires": [],
@@ -65,6 +66,6 @@
       "group": "判定"
     }
   },
-  "_note_tools_is_metadata": "本插件不注册工具，只包 onIncoming。",
+  "_note_tools_is_metadata": "本插件不注册工具，通过入站消息钩子控制唤醒。",
   "tools": []
 }

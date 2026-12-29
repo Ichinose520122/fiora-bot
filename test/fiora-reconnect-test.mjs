@@ -168,3 +168,43 @@ test('late events from an old socket do not disconnect or overwrite a new connec
   assert.equal(client.selfId, 'b'.repeat(24));
   assert.equal(events.length, 0);
 });
+
+test('legacy pong refreshes group scope and invalidates cached conversations without reconnect', async t => {
+  const group = 'd'.repeat(24);
+  let scope = { allowedGroupIds: [group], allowPrivate: true, allowProfile: true };
+  const { client, wss } = await fixture(t, true, (req, res) => {
+    if (req.url !== '/api/bot/v1/identity') return res.writeHead(404).end();
+    assert.equal(req.headers.authorization, 'Bearer test');
+    res.end(JSON.stringify({ user: { id: 'b'.repeat(24) }, scope, capabilities: { send: { image: false } } }));
+  });
+  await client.connect();
+  const ws = [...wss.clients][0];
+  client.conversationCache = [{ id: 'old' }];
+  ws.send(JSON.stringify({ type: 'pong', allowPrivate: true, allowProfile: true }));
+  await until(() => client.allowedGroupIds.includes(group));
+  assert.equal(client.conversationCache, null);
+  assert.equal(client.capabilities.send.image, false);
+  scope = { allowedGroupIds: [], allowPrivate: false, allowProfile: false };
+  ws.send(JSON.stringify({ type: 'pong', allowPrivate: false, allowProfile: false }));
+  await until(() => client.allowedGroupIds.length === 0);
+  assert.equal(client.allowProfile, false);
+  assert.equal(client.allowPrivate, false);
+  assert.equal(client.connected, true);
+});
+
+test('Fiora mentions preserve original text exactly and reject alias prefixes and embedded addresses', async t => {
+  const { segmentsToText } = await import('../src/onebot.js');
+  const { client, wss, events } = await fixture(t);
+  await client.connect();
+  const ws = [...wss.clients][0];
+  const samples = ['@大肥鱼 你好', '@大肥鱼干 你好', '@Bot，写日记', 'fish@Bot.com', '@小鲸鱼', '@Bot123'];
+  for (const text of samples) ws.send(JSON.stringify(incoming(text)));
+  await until(() => events.length === samples.length);
+  for (const [i, event] of events.entries()) {
+    const marks = [];
+    const rendered = await segmentsToText(event.message, { onebot: client,
+      resolveAtName: () => assert.fail('inline mentions need no directory lookup'), onAt: m => marks.push(m) });
+    assert.equal(rendered, samples[i]);
+    assert.equal(marks.some(m => m.qq === client.selfId), i % 2 === 0);
+  }
+});

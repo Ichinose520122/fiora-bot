@@ -7,7 +7,8 @@ import { isPlatformId, isChatKey } from './identifiers.js';
 //
 // 重构说明：所有工具通过 registerTool() 注册到 tool-registry.js，
 // 支持在设置页按卡片勾选启用/禁用。
-import { getConfig } from './config.js';
+import { fioraTools } from './platforms/fiora/capabilities.js';
+import { allowed, getConfig } from './config.js';
 import { normalizeMessageList, unquoteJsonString } from './util.js';
 import { formatStickerList } from './stickers.js';
 import { skillManager } from './skills/manager.js';
@@ -109,7 +110,7 @@ function midHint(ctx) {
     .filter((v) => v !== null && v !== undefined && String(v) !== '');
   const uniq = [...new Set(mids.map(String))].slice(-8);
   return uniq.length
-    ? `消息 id 只能用聊天记录里每条消息前的 #数字（最近可见：${uniq.join(' ')}），不要自己编`
+    ? `消息 id 只能用聊天记录里每条消息前的 #编号（最近可见：${uniq.join(' ')}），不要自己编`
     : '聊天记录里还没有带 #id 的消息';
 }
 
@@ -137,23 +138,13 @@ function imageParts(text, dataUrls) {
  *
  * 重构后：工具定义注册到 tool-registry，这里从 registry 读取并过滤。
  */
-export function buildToolDefs(platform) {
+export function buildToolDefs(platform, capabilities) {
   // 确保所有工具已注册（幂等）
   registerAllTools();
   // 加载插件工具（如果还没加载）
   loadPluginTools();
   const tools = listTools();
-  if (platform !== 'fiora') return tools;
-  return tools.filter((tool) => tool.id !== 'send_poke').map((tool) => {
-    if (!['send_message', 'send_sticker', 'send_image'].includes(tool.id)) return tool;
-    const properties = { ...tool.parameters.properties };
-    delete properties.replyToMessageId;
-    delete properties.atUserId;
-    const description = tool.id === 'send_message'
-      ? '发送普通文字到当前会话。messages 传字符串发一条，传字符串数组分多条发送。'
-      : tool.description;
-    return { ...tool, description, parameters: { ...tool.parameters, properties } };
-  });
+  return platform === 'fiora' ? fioraTools(tools, capabilities) : tools;
 }
 
 /** 加载插件工具（幂等） */
@@ -193,8 +184,8 @@ function registerAllTools() {
         });
         ctx.session.sent.push(...result.sent.map((s) => ({ type: 'text', text: s.text, at: s.at })));
         ctx.emit('session-update', ctx.session.id);
-        const note = ['已发送。不要输出"已发送"类汇报，继续思考下一步或直接结束。'];
-        if (result.failed.length) note.push(`（另有 ${result.failed.length} 条发送失败：${result.failed.map((f) => f.error).join('；')}——成功的不需要重发，失败的请稍后再试或减少条数）`);
+        const note = [result.failed.length ? '部分发送失败。' : '已发送。不要输出"已发送"类汇报，继续思考下一步或直接结束。'];
+        if (result.failed.length) note.push(`（另有 ${result.failed.length} 条发送失败：${result.failed.map((f) => f.error).join('；')}。只重试失败的原消息）`);
         return ok({ sent: result.sent.length, messageIds: result.sent.map((s) => s.messageId), note: note.join('') });
       } catch (error) {
         return err(error?.message ?? error);
@@ -235,20 +226,16 @@ function registerAllTools() {
         }
         const wantTarget = String(args.targetChatKey ?? '').trim();
         if (!isChatKey(wantTarget)) {
-          return err('targetChatKey 格式应为 group:群号 或 private:QQ号');
+          return err('请使用 get_chats 返回的完整会话编号');
         }
         if (wantTarget === ctx.chatKey) {
           return err(`目标 ${wantTarget} 就是当前会话，直接用 send_message 即可。`);
         }
         const [tKind, tId] = wantTarget.split(':');
-        const allow = getConfig().allow || {};
-        const allowList = (tKind === 'group' ? allow.groups : allow.private) || [];
-        // 白名单空名单口径必须与消息入口 app.allowed() 一致（群/私聊统一：
-        // 空名单 + allowAllWhenEmpty 才放行）。曾经私聊在这里无条件放行，
-        // 入口拒收私聊、send_to 却能替模型把消息发给任意私聊 QQ —— 同一
-        // 白名单概念两处判定相反。
-        const allowedAll = allowList.length === 0 && getConfig().allowAllWhenEmpty === true;
-        if (!(allowList.map(String).includes(tId) || allowedAll)) {
+        // 跨会话主动发送保留显式白名单要求，不能将接收范围扩大为发送范围。
+        const cfg = getConfig();
+        const list = cfg.allow?.[tKind === 'group' ? 'groups' : 'private'] || [];
+        if (!allowed(tKind, tId, cfg) || (!list.length && cfg.allowAllWhenEmpty !== true)) {
           return err(`目标 ${wantTarget} 不在白名单内，不能发送。`);
         }
         const messages = normalizeMessageList(args.messages);
@@ -495,7 +482,7 @@ function registerAllTools() {
           messageId: m.mid ?? undefined,
           time: new Date(m.ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
           // sender 带 QQ 号（与提示词历史同口径）：模型按 id 对齐人，@/拍一拍/记印象才不会指错
-          sender: m.self ? '我' : `${m.senderName}${m.senderId ? `(QQ:${m.senderId})` : ''}`,
+          sender: m.self ? '我' : `${m.senderName}${m.senderId ? `(${ctx.onebot?.platform === 'fiora' ? 'ID' : 'QQ'}:${m.senderId})` : ''}`,
           senderId: m.self ? undefined : (m.senderId || undefined),
           text: m.text
         }))

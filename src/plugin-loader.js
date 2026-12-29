@@ -42,6 +42,15 @@ const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const SKILLS_DIR = path.resolve(APP_ROOT, 'skills');
 const PLUGINS_DIR = path.resolve(APP_ROOT, 'plugins');
 
+// Docker 挂载的扩展独立于镜像。只比较版本，绝不覆盖用户目录。
+const bundledFile = path.join(APP_ROOT, 'bundled-extensions.json');
+const bundledVersions = new Map();
+if (fs.existsSync(bundledFile)) {
+  for (const [id, version] of Object.entries(JSON.parse(fs.readFileSync(bundledFile, 'utf8')))) {
+    bundledVersions.set(id, version);
+  }
+}
+
 let moduleGeneration = 0;
 const reloadRootParam = 'fiora-extension-root';
 const reloadGenerationParam = 'fiora-extension-generation';
@@ -402,6 +411,7 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
 
   const skill = {
     manifest,
+    bundledVersion: bundledVersions.get(manifest.id),
     source: found.source,
     dir,
     // 仓库相对目录 + 目录语义类型，供状态视图/UI/审计使用

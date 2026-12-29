@@ -18,3 +18,4 @@
 !scripts/
 !scripts/start.mjs
 !scripts/healthcheck.mjs
+!scripts/bundled-extensions.mjs

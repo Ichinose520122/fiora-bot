@@ -1,13 +1,11 @@
+import { fullUrl } from './platforms/fiora/messages.js';
+import { DeliveryWindow, requestError } from './platforms/fiora/delivery.js';
+import { prepareImage } from './platforms/fiora/media.js';
+import { FioraDirectory } from './platforms/fiora/directory.js';
 import WebSocket from 'ws';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { FioraEvents } from './platforms/fiora/events.js';
 import { splitForFiora } from './md-to-plain.js';
-
-const EventPollInterval = 30000;
-const EventPollPageLimit = 20;
-const EventDeduplicationWindow = 10 * 60 * 1000;
 
 export function getFioraRuntimeHeaders(platform = process.platform, env = process.env) {
   return {
@@ -21,8 +19,9 @@ function getFriendId(userId1, userId2) {
   return userId2 + userId1;
 }
 
-export class FioraClient {
-  constructor({ url, apiKey, onEvent, eventCheckpointFile, log = console.log }) {
+export class FioraClient extends FioraDirectory {
+  constructor({ url, apiKey, onEvent, eventCheckpointFile, mentionAliases = () => [], log = console.log }) {
+    super();
     this.platform = 'fiora';
     this.maxTextLength = 2048; // Fiora 按 String.length 校验文本长度（UTF-16 码元）。
     this.siteUrl = String(url || '').replace(/\/+$/, '');
@@ -30,6 +29,9 @@ export class FioraClient {
     this.onEvent = onEvent || (() => {});
     this.eventCheckpointFile = eventCheckpointFile;
     this.log = log;
+    this.mentionAliases = mentionAliases;
+    this.capabilities = {};
+    this.delivery = new DeliveryWindow();
 
     this.socket = null;
     this.connected = false;
@@ -41,10 +43,6 @@ export class FioraClient {
     this.allowedGroupIds = [];
     this.allowPrivate = false;
     this.allowProfile = false;
-    this.conversationCache = null;
-    this.conversationCacheAt = 0;
-    this.conversationRequest = null;
-
     this.statusListeners = new Set();
     this.#closedByUs = false;
     this.#reconnectTimer = null;
@@ -58,13 +56,7 @@ export class FioraClient {
   #pingTimer;
   #failedAttempts;
   #pendingRequests;
-  #eventPollTimer;
-  #eventPollAbort;
-  #eventCursor;
-  #eventScope;
-  #recentEvents = new Map();
-  #pendingEvents = new Map();
-  #checkpointWrite = Promise.resolve();
+  #events = new FioraEvents(this);
 
   onStatus(fn) {
     this.statusListeners.add(fn);
@@ -112,7 +104,13 @@ export class FioraClient {
 
   async close() {
     this.#closedByUs = true;
-    this.#stopEventPoll();
+    this.delivery.cancel();
+    for (const request of this.#pendingRequests.values()) {
+      clearTimeout(request.timeout);
+      request.reject(new Error('Fiora 客户端已关闭'));
+    }
+    this.#pendingRequests.clear();
+    this.#events.stop();
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
     if (this.#pingTimer) clearInterval(this.#pingTimer);
     this.#reconnectTimer = null;
@@ -121,7 +119,7 @@ export class FioraClient {
     this.socket = null;
     if (socket) { try { socket.close(); } catch {} }
     this.#setStatus(false);
-    await this.#checkpointWrite;
+    await this.#events.flush();
   }
 
   async reconnect() {
@@ -144,7 +142,7 @@ export class FioraClient {
     try {
       const u = new URL(this.siteUrl);
       const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-      wsUrl = `${proto}//${u.host}/api/bot/v1/ws?token=${encodeURIComponent(this.apiKey)}`;
+      wsUrl = `${proto}//${u.host}/api/bot/v1/ws`;
     } catch (err) {
       this.log(`[Fiora] 站点地址格式错误: ${this.siteUrl}`);
       this.#setStatus(false, '站点地址格式错误');
@@ -193,36 +191,30 @@ export class FioraClient {
       if (!data) return;
 
       if (data.type === 'ready') {
+        this.capabilities = data.capabilities || {};
         this.selfId = data.user?.id || '';
         this.selfNickname = data.user?.name || '大肥鱼';
         this.selfInfo = { user_id: this.selfId, nickname: this.selfNickname, avatar: data.user?.avatar || '' };
         this.allowProfile = !!data.scope?.allowProfile;
         this.allowedGroupIds = data.scope?.allowedGroupIds || [];
         this.allowPrivate = !!data.scope?.allowPrivate;
-        this.conversationCache = null;
+        this.invalidateDirectory();
         this.#setStatus(true);
-        this.#startEventPoll(socket);
+        this.#events.start(socket);
         this.log(`[Fiora] 身份初始化完成: ${this.selfNickname} (${this.selfId})，授权群数: ${this.allowedGroupIds.length}`);
         return;
       }
 
       if (data.type === 'pong') {
-        if (typeof data.allowProfile === 'boolean') this.allowProfile = data.allowProfile;
-        if (typeof data.allowPrivate === 'boolean') this.allowPrivate = data.allowPrivate;
+        this.#identityGeneration++;
+        this.#applyScope(data);
+        if (data.capabilities) this.capabilities = data.capabilities;
+        // 旧网关的心跳只包含两个布尔值，需通过 v1 身份接口刷新群范围。
+        if (!Array.isArray(data.allowedGroupIds)) void this.#refreshIdentity(socket);
         return;
       }
 
-      if (data.type === 'sent') {
-        const pending = this.#pendingRequests.get(data.requestId);
-        if (pending) {
-          clearTimeout(pending.timeout);
-          this.#pendingRequests.delete(data.requestId);
-          pending.resolve(data);
-        }
-        return;
-      }
-
-      if (data.type === 'uploaded') {
+      if (data.type === 'sent' || data.type === 'uploaded') {
         const pending = this.#pendingRequests.get(data.requestId);
         if (pending) {
           clearTimeout(pending.timeout);
@@ -238,14 +230,14 @@ export class FioraClient {
           if (pending) {
             clearTimeout(pending.timeout);
             this.#pendingRequests.delete(data.requestId);
-            pending.reject(new Error(data.error || '操作失败'));
+            pending.reject(requestError(data.error || '操作失败', data.status, data.retryAfter));
           }
         }
         return;
       }
 
       if (data.type === 'message.created') {
-        this.#handleIncomingMessage(data.message).catch(error => {
+        this.#events.accept(data.message).catch(error => {
           this.log(`[Fiora] 处理实时消息失败: ${error.message}`);
         });
       }
@@ -262,8 +254,40 @@ export class FioraClient {
     });
   }
 
+  #identityGeneration = 0;
+
+  #applyScope(scope) {
+    if (!scope) return;
+    const ids = scope.allowedGroupIds;
+    const privateChanged = typeof scope.allowPrivate === 'boolean' && this.allowPrivate !== scope.allowPrivate;
+    const groupsChanged = Array.isArray(ids) && ids.every(id => typeof id === 'string')
+      && (ids.length !== this.allowedGroupIds.length || ids.some(id => !this.allowedGroupIds.includes(id)));
+    if (groupsChanged) this.allowedGroupIds = [...ids];
+    if (privateChanged) this.allowPrivate = scope.allowPrivate;
+    if (typeof scope.allowProfile === 'boolean') this.allowProfile = scope.allowProfile;
+    if (privateChanged || groupsChanged) this.invalidateDirectory();
+  }
+
+  async #refreshIdentity(socket) {
+    const generation = this.#identityGeneration;
+    try {
+      const res = await fetch(this.siteUrl + '/api/bot/v1/identity', {
+        headers: { Authorization: 'Bearer ' + this.apiKey },
+        signal: AbortSignal.timeout(8000), redirect: 'error'
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const identity = await res.json();
+      if (this.socket !== socket || this.#identityGeneration !== generation || !this.connected) return;
+      if (!this.selfId || identity.user?.id !== this.selfId) throw new Error('机器人身份不一致');
+      this.#applyScope(identity.scope);
+      if (identity.capabilities) this.capabilities = identity.capabilities;
+    } catch (error) {
+      if (this.socket === socket) this.log('[Fiora] 刷新会话授权失败: ' + error.message);
+    }
+  }
+
   #handleDisconnect(reason) {
-    this.#stopEventPoll();
+    this.#events.stop();
     if (this.#pingTimer) clearInterval(this.#pingTimer);
     this.#pingTimer = null;
     const socket = this.socket;
@@ -283,299 +307,12 @@ export class FioraClient {
     }, delayMs);
   }
 
-  #stopEventPoll() {
-    clearTimeout(this.#eventPollTimer);
-    this.#eventPollTimer = undefined;
-    this.#eventPollAbort?.abort();
-    this.#eventPollAbort = undefined;
-  }
-
-  #loadEventCursor() {
-    const scope = crypto.createHash('sha256').update(JSON.stringify([this.siteUrl, this.apiKey, this.selfId])).digest('hex');
-    if (scope === this.#eventScope) return;
-    this.#eventScope = scope;
-    this.#eventCursor = undefined;
-    this.#recentEvents.clear();
-    if (!this.eventCheckpointFile) return;
-    try {
-      const record = JSON.parse(fs.readFileSync(this.eventCheckpointFile, 'utf8'));
-      if (record.scope === scope && typeof record.cursor === 'string' && record.cursor.length <= 1024) {
-        this.#eventCursor = record.cursor;
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') this.log(`[Fiora] 无法读取上次的消息游标: ${error.message}`);
-    }
-  }
-
-  #saveEventCursor() {
-    if (!this.eventCheckpointFile) return;
-    const file = this.eventCheckpointFile;
-    const record = JSON.stringify({ scope: this.#eventScope, cursor: this.#eventCursor || null });
-    this.#checkpointWrite = this.#checkpointWrite.then(async () => {
-      const temporary = `${file}.${process.pid}.tmp`;
-      await fs.promises.writeFile(temporary, record, { mode: 0o600 });
-      await fs.promises.rename(temporary, file);
-    }).catch(error => this.log(`[Fiora] 无法保存消息游标: ${error.message}`));
-  }
-
-  #startEventPoll(socket) {
-    if (this.#eventPollAbort || this.socket !== socket) return;
-    this.#loadEventCursor();
-    const controller = new AbortController();
-    this.#eventPollAbort = controller;
-    const { signal } = controller;
-    const poll = async () => {
-      let delay = EventPollInterval;
-      let pollAgain = true;
-      const previousCursor = this.#eventCursor;
-      try {
-        for (let page = 0; page < EventPollPageLimit; page++) {
-          const url = new URL('/api/bot/v1/events', this.siteUrl);
-          url.searchParams.set('limit', '100');
-          const cursor = this.#eventCursor;
-          if (cursor) url.searchParams.set('cursor', cursor);
-          const response = await fetch(url, {
-            headers: { Authorization: `Bearer ${this.apiKey}` },
-            signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-            redirect: 'error',
-          });
-          if (signal.aborted) return;
-          if (response.status === 404) {
-            pollAgain = false;
-            this.log('[Fiora] 当前服务端不支持断线补收，将继续接收实时消息');
-            break;
-          }
-          if (cursor && [400, 409].includes(response.status)) {
-            this.log('[Fiora] 消息恢复游标已失效，断线缺口可能无法补齐，将从当前时间继续');
-            this.#eventCursor = undefined;
-            continue;
-          }
-          if (response.status === 429) {
-            const seconds = Number(response.headers.get('retry-after'));
-            delay = Number.isFinite(seconds) && seconds > 0 ? Math.max(delay, seconds * 1000) : 60000;
-            break;
-          }
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const result = await response.json();
-          if (signal.aborted) return;
-          if (!Array.isArray(result?.events) || typeof result.cursor !== 'string' || !result.cursor
-            || typeof result.hasMore !== 'boolean' || (result.hasMore && result.cursor === cursor)) {
-            throw new Error('消息恢复响应无效');
-          }
-          this.#pruneRecentEvents();
-          for (const event of result.events) {
-            if (signal.aborted) return;
-            if (event?.type === 'message.created') await this.#handleIncomingMessage(event.message, true);
-          }
-          if (signal.aborted) return;
-          this.#eventCursor = result.cursor;
-          if (!result.hasMore) break;
-        }
-      } catch (error) {
-        if (!signal.aborted) this.log(`[Fiora] 补收消息失败: ${error.message}`);
-      } finally {
-        if (this.#eventPollAbort === controller && this.#eventCursor !== previousCursor) this.#saveEventCursor();
-        if (!signal.aborted && pollAgain) {
-          this.#eventPollTimer = setTimeout(poll, delay);
-          this.#eventPollTimer.unref?.();
-        }
-      }
-    };
-    void poll();
-  }
-
-  #pruneRecentEvents(now = Date.now()) {
-    for (const [id, seenAt] of this.#recentEvents) {
-      if (now - seenAt <= EventDeduplicationWindow) break;
-      this.#recentEvents.delete(id);
-    }
-  }
-
-  #toFullUrl(pathStr) {
-    if (!pathStr) return '';
-    const str = String(pathStr).trim();
-    if (str.startsWith('http://') || str.startsWith('https://')) return str;
-    if (str.startsWith('//')) {
-      const proto = this.siteUrl.startsWith('https:') ? 'https:' : 'http:';
-      return `${proto}${str}`;
-    }
-    const base = this.siteUrl.replace(/\/+$/, '');
-    const cleanPath = str.startsWith('/') ? str : `/${str}`;
-    return `${base}${cleanPath}`;
-  }
-
-  async #handleIncomingMessage(msg, recovered = false) {
-    if (!msg || !msg.id || !msg.conversationId || msg.deleted) return;
-    // Filter out our own messages
-    if (msg.user?.id && String(msg.user.id) === String(this.selfId)) return;
-    const receivedAt = Date.now();
-    this.#pruneRecentEvents(receivedAt);
-    const messageId = `${this.#eventScope}:${msg.id}`;
-    if (this.#recentEvents.has(messageId)) return;
-    if (this.#pendingEvents.has(messageId)) return this.#pendingEvents.get(messageId);
-
-    const convId = String(msg.conversationId);
-    const isGroup = convId.length !== 48 || this.allowedGroupIds.includes(convId);
-    const senderId = String(msg.user?.id || '');
-    const senderName = String(msg.user?.name || senderId || '未知群友');
-    const content = String(msg.content || '').trim();
-    const msgType = String(msg.type || 'text');
-
-    const event = {
-      post_type: 'message',
-      message_type: isGroup ? 'group' : 'private',
-      group_id: isGroup ? convId : undefined,
-      user_id: senderId,
-      message_id: msg.id,
-      ...(recovered ? { fiora_recovered: true } : {}),
-      sender: {
-        user_id: senderId,
-        nickname: senderName,
-        card: senderName,
-      },
-      time: Math.floor(new Date(msg.createdAt || Date.now()).getTime() / 1000),
-      raw_message: '',
-      message: [],
-    };
-
-    if (msgType === 'image') {
-      const fullUrl = this.#toFullUrl(content);
-      event.raw_message = `[CQ:image,file=${fullUrl},url=${fullUrl}]`;
-      event.message = [
-        {
-          type: 'image',
-          data: {
-            file: fullUrl,
-            url: fullUrl,
-            summary: '图片',
-          },
-        },
-      ];
-    } else if (msgType === 'file') {
-      let fileName = '文件';
-      let fileSize = 0;
-      try {
-        const fileObj = JSON.parse(content);
-        fileName = fileObj.filename || fileObj.name || fileName;
-        fileSize = fileObj.size || fileSize;
-      } catch {}
-      event.raw_message = `[文件: ${fileName}]`;
-      event.message = [
-        {
-          type: 'file',
-          data: { name: fileName, size: fileSize },
-        },
-      ];
-    } else {
-      // Normal text or code
-      event.raw_message = content;
-      event.message = [
-        {
-          type: 'text',
-          data: { text: content },
-        },
-      ];
-
-      // If text mentions @大肥鱼 or aliases, synthesize an at segment
-      const escapedNick = (this.selfNickname || '大肥鱼').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const atPattern = new RegExp(`@(?:${escapedNick}|大肥鱼|小鲸鱼|肥鱼)`, 'i');
-      if (atPattern.test(content)) {
-        event.message.unshift({
-          type: 'at',
-          data: { qq: this.selfId, text: `@${this.selfNickname}` },
-        });
-      }
-    }
-
-    const processing = Promise.resolve().then(() => this.onEvent(event)).then(() => {
-      this.#recentEvents.set(messageId, Date.now());
-    }).finally(() => this.#pendingEvents.delete(messageId));
-    this.#pendingEvents.set(messageId, processing);
-    return processing;
-  }
-
   /**
    * 上传本地/网络/Base64 图片到 Fiora 服务器，返回 /ImageMessage/... 路径
    */
   async uploadImage(fileRef) {
-    if (!fileRef) throw new Error('未提供图片文件');
-
-    let raw = fileRef;
-    if (typeof raw === 'object' && raw.file) raw = raw.file;
-    if (typeof raw === 'object' && raw.url) raw = raw.url;
-
-    // If already on Fiora or OSS
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (/^\/?ImageMessage\//.test(trimmed)) {
-        return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-      }
-    }
-
-    let buffer;
-    let fileName = 'image.png';
-
-    if (Buffer.isBuffer(raw)) {
-      buffer = raw;
-    } else if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (trimmed.startsWith('data:image/')) {
-        const commaIdx = trimmed.indexOf(',');
-        const meta = trimmed.slice(0, commaIdx);
-        const match = meta.match(/data:image\/([a-zA-Z0-9]+);base64/);
-        const ext = match ? match[1].toLowerCase() : 'png';
-        fileName = `image.${ext === 'jpeg' ? 'jpg' : ext}`;
-        buffer = Buffer.from(trimmed.slice(commaIdx + 1), 'base64');
-      } else if (trimmed.startsWith('base64://')) {
-        buffer = Buffer.from(trimmed.slice(9), 'base64');
-      } else if (trimmed.startsWith('file://')) {
-        try {
-          const localPath = fileURLToPath(trimmed);
-          fileName = path.basename(localPath) || 'image.png';
-          buffer = await fs.promises.readFile(localPath);
-        } catch {
-          const localPath = trimmed.replace(/^file:\/\/\/?/, '');
-          fileName = path.basename(localPath) || 'image.png';
-          buffer = await fs.promises.readFile(decodeURIComponent(localPath));
-        }
-      } else if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/') || fs.existsSync(trimmed)) {
-        fileName = path.basename(trimmed) || 'image.png';
-        buffer = await fs.promises.readFile(trimmed);
-      } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-        try {
-          const u = new URL(trimmed);
-          if (u.pathname.startsWith('/ImageMessage/')) {
-            return u.pathname;
-          }
-        } catch {}
-        fileName = path.basename(new URL(trimmed).pathname) || 'image.png';
-        const res = await fetch(trimmed);
-        if (!res.ok) throw new Error(`下载外部图片失败: HTTP ${res.status}`);
-        buffer = Buffer.from(await res.arrayBuffer());
-      } else {
-        try {
-          buffer = Buffer.from(trimmed, 'base64');
-        } catch {
-          throw new Error(`无法识别图片路径: ${trimmed}`);
-        }
-      }
-    } else {
-      throw new Error('不支持的图片类型');
-    }
-
-    if (!buffer || buffer.length === 0) {
-      throw new Error('图片数据为空');
-    }
-
-    let ext = (path.extname(fileName) || '').replace(/^\./, '').toLowerCase();
-    if (!['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
-      if (buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) ext = 'jpg';
-      else if (buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ext = 'png';
-      else if (['GIF87a', 'GIF89a'].includes(buffer.toString('ascii', 0, 6))) ext = 'gif';
-      else if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') ext = 'webp';
-      else ext = 'png';
-      fileName = `image.${ext}`;
-    }
+    const { buffer, fileName, url } = await prepareImage(fileRef, this.siteUrl);
+    if (url) return url;
 
     // Try WebSocket upload first
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
@@ -600,6 +337,7 @@ export class FioraClient {
         });
         return result;
       } catch (wsErr) {
+        if (this.#closedByUs || wsErr.status) throw wsErr;
         this.log(`[Fiora] WS 上传未完成 (${wsErr.message})，回退 HTTP 上传`);
       }
     }
@@ -607,6 +345,7 @@ export class FioraClient {
     // Fallback: HTTP POST
     const uploadUrl = `${this.siteUrl}/api/bot/v1/images`;
     const res = await fetch(uploadUrl, {
+      signal: AbortSignal.timeout(120000), redirect: 'error',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -616,7 +355,7 @@ export class FioraClient {
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `HTTP ${res.status} 上传图片失败`);
+      throw requestError(body.error || '上传图片失败', res.status, res.headers.get('retry-after'));
     }
     const data = await res.json();
     return data.url;
@@ -661,9 +400,9 @@ export class FioraClient {
     this.assertSendOptions(options);
     const content = String(text ?? '');
     if (kind === 'private') {
-      return this.sendPrivateMsg(id, content);
+      return this.sendPrivateMsg(id, content, options.requestId);
     }
-    return this.sendGroupMsg(id, content);
+    return this.sendGroupMsg(id, content, options.requestId);
   }
 
   /**
@@ -678,6 +417,7 @@ export class FioraClient {
    */
   async sendImage(kind, id, fileRef, options = {}) {
     this.assertSendOptions(options);
+    if (this.capabilities?.send?.image === false) throw new Error('当前站点不支持发送图片');
     try {
       const rawRef = typeof fileRef === 'object' && fileRef?.file ? fileRef.file : fileRef;
       const conversationId = kind === 'private'
@@ -719,57 +459,14 @@ export class FioraClient {
     if (user?.id !== selfId || this.selfId !== selfId || !user.name) throw new Error('Fiora 身份不一致');
     this.selfNickname = user.name;
     this.selfInfo = { user_id: selfId, nickname: user.name, avatar: user.avatar || '' };
-    this.conversationCache = null;
+    this.invalidateDirectory();
     return user;
-  }
-
-  async getConversations() {
-    if (this.conversationCache && Date.now() - this.conversationCacheAt < 30000) {
-      return this.conversationCache;
-    }
-    if (this.conversationRequest) return this.conversationRequest;
-    this.conversationRequest = (async () => {
-      const res = await fetch(`${this.siteUrl}/api/bot/v1/conversations`, {
-        headers: { Authorization: `Bearer ${this.apiKey}` },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) throw new Error(`获取 Fiora 会话失败: HTTP ${res.status}`);
-      const data = await res.json();
-      if (!Array.isArray(data.conversations)) throw new Error('Fiora 会话列表格式错误');
-      this.conversationCache = data.conversations;
-      this.conversationCacheAt = Date.now();
-      return data.conversations;
-    })();
-    try { return await this.conversationRequest; }
-    finally { this.conversationRequest = null; }
-  }
-
-  privatePeerId(conversationId) {
-    const id = String(conversationId);
-    if (this.selfId && id.length === this.selfId.length * 2) {
-      if (id.startsWith(this.selfId)) return id.slice(this.selfId.length);
-      if (id.endsWith(this.selfId)) return id.slice(0, -this.selfId.length);
-    }
-    return id;
-  }
-
-  // 只信任服务端双向好友列表中的 UID，不能从用户名或消息正文推断。
-  privateUid(peerId) {
-    if (!this.conversationCache || Date.now() - this.conversationCacheAt >= 30000) return '';
-    return this.conversationCache.find(c => c.type === 'private' && this.privatePeerId(c.id) === peerId)?.uid || '';
-  }
-
-  async getChatName(kind, id) {
-    const conversations = await this.getConversations();
-    const item = conversations.find((c) => c.type === kind &&
-      (String(c.id) === String(id) || (kind === 'private' && this.privatePeerId(c.id) === String(id))));
-    return item ? String(item.name || '') : '';
   }
 
   /**
    * 发送群消息
    */
-  async sendGroupMsg(groupId, message) {
+  async sendGroupMsg(groupId, message, requestId) {
     if (Array.isArray(message)) {
       return this.sendSegments('group', groupId, message);
     }
@@ -784,13 +481,13 @@ export class FioraClient {
       return this.sendImage('group', groupId, cqMatch[1]);
     }
 
-    return this.sendRaw(groupId, text, 'text');
+    return this.sendRaw(groupId, text, 'text', requestId);
   }
 
   /**
    * 发送私聊消息
    */
-  async sendPrivateMsg(userId, message) {
+  async sendPrivateMsg(userId, message, requestId) {
     if (Array.isArray(message)) {
       return this.sendSegments('private', userId, message);
     }
@@ -806,7 +503,7 @@ export class FioraClient {
     }
 
     const conversationId = userId.length === 48 ? userId : getFriendId(this.selfId, userId);
-    return this.sendRaw(conversationId, text, 'text');
+    return this.sendRaw(conversationId, text, 'text', requestId);
   }
 
   /** 供发送队列与直接调用共用的 Fiora 文本分段规则。 */
@@ -815,9 +512,9 @@ export class FioraClient {
   }
 
   /** 基础消息发送：通过 WebSocket 实时上报（网络异常时带 HTTP 回退）。 */
-  async sendRaw(conversationId, content, type = 'text') {
+  async sendRaw(conversationId, content, type = 'text', requestId) {
     const parts = type === 'text' ? this.splitText(content) : [content];
-    if (parts.length <= 1) return this.#sendRawMessage(conversationId, parts[0] ?? '', type);
+    if (parts.length <= 1) return this.#sendRawMessage(conversationId, parts[0] ?? '', type, requestId);
 
     const sent = [];
     for (const part of parts) {
@@ -833,19 +530,30 @@ export class FioraClient {
     return { message_id: sent.at(-1).message_id, sent };
   }
 
-  async #sendRawMessage(conversationId, content, type) {
-    const requestId = crypto.randomUUID();
-
-    if (!this.connected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      // Fallback to HTTP POST if WebSocket is briefly reconnecting
-      return this.#sendViaHttp(conversationId, content, requestId, type);
+  async #sendRawMessage(conversationId, content, type, requestId = crypto.randomUUID()) {
+    if (this.#closedByUs) throw new Error('Fiora 客户端已关闭');
+    const self = this.selfId;
+    const attempt = (signal, http = false) => {
+      if (self && self !== this.selfId) throw new Error('Fiora 身份已切换');
+      if (this.capabilities?.send?.[type] === false) throw new Error('当前站点不支持发送该消息类型');
+      if (http || !this.connected || this.socket?.readyState !== WebSocket.OPEN) {
+        return this.#sendViaHttp(conversationId, content, requestId, type, signal);
+      }
+      return this.#sendViaSocket(conversationId, content, requestId, type);
+    };
+    try { return await this.delivery.send(attempt); }
+    catch (error) {
+      if (!error.fallback || this.#closedByUs) throw error;
+      // WS 回执丢失时仍属同一任务，HTTP 回退也占用主站发送额度。
+      return this.delivery.send(signal => attempt(signal, true));
     }
+  }
 
+  #sendViaSocket(conversationId, content, requestId, type) {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.#pendingRequests.delete(requestId);
-        // Timeout over WS, try HTTP fallback
-        this.#sendViaHttp(conversationId, content, requestId, type).then(resolve).catch(reject);
+        reject(Object.assign(new Error('Fiora 发送回执超时'), { fallback: true }));
       }, 15000);
 
       this.#pendingRequests.set(requestId, {
@@ -866,10 +574,11 @@ export class FioraClient {
     });
   }
 
-  async #sendViaHttp(conversationId, content, requestId, type = 'text') {
+  async #sendViaHttp(conversationId, content, requestId, type, signal) {
     const url = `${this.siteUrl}/api/bot/v1/messages`;
     const res = await fetch(url, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.apiKey}`,
@@ -878,7 +587,7 @@ export class FioraClient {
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `HTTP ${res.status}`);
+      throw requestError(body.error || 'HTTP ' + res.status, res.status, res.headers.get('retry-after'));
     }
     const data = await res.json();
     if (!data?.id) throw new Error('Fiora 发送回执缺少消息 ID');
@@ -938,43 +647,10 @@ export class FioraClient {
       return this.getMsg(params.message_id);
     }
     if (action === 'get_image') {
-      const fullUrl = this.#toFullUrl(params.file);
-      return { file: fullUrl, url: fullUrl };
+      const url = fullUrl(this.siteUrl, params.file);
+      return { file: url, url };
     }
     throw new Error(`Fiora 不支持 OneBot 动作：${action}`);
-  }
-
-  async getGroupMemberInfo(groupId, userId) {
-    const members = await this.getGroupMemberList(groupId);
-    return members.find((m) => m.user_id === userId) || { user_id: userId, nickname: '群友', card: '群友' };
-  }
-
-  async getGroupMemberList(groupId) {
-    const members = [];
-    const visited = new Set();
-    let after = '';
-    do {
-      const query = new URLSearchParams({ conversationId: String(groupId), limit: '100' });
-      if (after) query.set('after', after);
-      const url = `${this.siteUrl}/api/bot/v1/members?${query}`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${this.apiKey}` },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) throw new Error(`获取 Fiora 成员失败: HTTP ${res.status}`);
-      const data = await res.json();
-      if (!Array.isArray(data.members)) throw new Error('Fiora 成员列表格式错误');
-      members.push(...data.members.map((m) => ({
-        user_id: String(m.id),
-        nickname: m.name,
-        card: m.name,
-        avatar: m.avatar || '',
-      })));
-      after = data.next ? String(data.next) : '';
-      if (after && visited.has(after)) throw new Error('Fiora 成员分页游标重复');
-      if (after) visited.add(after);
-    } while (after);
-    return members;
   }
 
   async getMsg(messageId) {

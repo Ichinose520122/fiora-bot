@@ -1398,6 +1398,9 @@ function renderModulePage(kind) {
     } else if (s.enabled && !s.active) {
       errLine = String(s.reason || (s.missingRequires || []).map((r) => `缺少能力：${r}`).join('、') || '依赖未就绪').slice(0, 160);
     }
+    if (s.bundledVersion && s.bundledVersion !== s.version) {
+      errLine = [errLine, '挂载版本与镜像内置版本 v' + s.bundledVersion + ' 不同，已保留挂载文件。'].filter(Boolean).join(' ');
+    }
     const allFields = Object.keys(s.configSchema || {});
     const settingsBtn = allFields.length
       ? `<button class="mcard-gear" data-skill-id="${esc(s.id)}" title="设置（${allFields.length} 项）" aria-label="打开 ${esc(s.name)} 的设置">⚙</button>`

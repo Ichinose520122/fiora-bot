@@ -30,7 +30,8 @@ COPY --chown=node:node assets ./assets
 COPY --chown=node:node plugins ./plugins
 COPY --chown=node:node skills ./skills
 COPY --chown=node:node config ./config
-COPY --chown=node:node scripts/start.mjs scripts/healthcheck.mjs ./scripts/
+COPY --chown=node:node scripts/start.mjs scripts/healthcheck.mjs scripts/bundled-extensions.mjs ./scripts/
+RUN node scripts/bundled-extensions.mjs > bundled-extensions.json
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 VOLUME ["/app/data"]

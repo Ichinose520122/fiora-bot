@@ -42,6 +42,7 @@ export const MULTI_PROVIDER_CAPABILITIES = new Set([
   'llm.usage',
   'llm.retry-advisor',
   'tool.guard',
+  'message.incoming-guard',
   'media.download'
 ]);
 
@@ -155,6 +156,9 @@ export class SkillManager {
     if (skill.loadError) {
       return { ok: false, code: SKILL_ERROR.NOT_LOADED, reason: skill.loadError };
     }
+    if (id === 'qq-self' && (context.platform || context.onebot?.platform || context.runtimeContext?.platform) === 'fiora') {
+      return { ok: false, code: SKILL_ERROR.UNAVAILABLE, reason: '需要 QQ 空间接口。Fiora 请使用肥鱼换装。' };
+    }
     if (visited.has(id)) return { ok: true, code: null, reason: '' };
     visited.add(id);
 
@@ -238,6 +242,7 @@ export class SkillManager {
       id: m.id,
       name: m.name,
       version: m.version,
+      bundledVersion: skill.bundledVersion || null,
       apiVersion: m.apiVersion,
       category: m.category,
       description: m.description,
@@ -458,9 +463,9 @@ export class SkillManager {
         }
       }
     }
-    // 去重（同 id 后写覆盖），再按 priority 降序
+    // 片段 ID 只在技能内部唯一。多个旧版 prompt.instruction 都会被命名为 main。
     const byId = new Map();
-    for (const s of out) byId.set(s.id, s);
+    for (const s of out) byId.set(JSON.stringify([s.skillId, s.id]), s);
     return [...byId.values()].sort((a, b) => (b.priority || 0) - (a.priority || 0));
   }
 

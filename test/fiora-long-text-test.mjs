@@ -204,3 +204,60 @@ test('OneBot retains its 4000 preference and explicit no-split config', async ()
     assert.deepEqual(texts.map((s) => s.length), hardSplitAt ? [4000, 1000] : [5000]);
   }
 });
+
+test('queue stops at a failed chunk, resumes with the same UUID and archives each receipt once', async t => {
+  const { client, requests } = await gateway(t, { rejectHttpAt: 2 });
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  Object.assign(cfg.send, { minGapMs: 200, maxGapMs: 200, byLengthMs: 0.001 });
+  setRuntimeConfig(cfg);
+  const archived = [];
+  const queue = new SendQueue({ onebot: client, store: { appendSelf: (_, m) => archived.push(m.text) } });
+  const text = 'A'.repeat(2048) + 'B'.repeat(2048) + 'C';
+  const send = () => queue.sendTextBatch('group:' + groupId, text);
+  const first = await send();
+  assert.equal(first.failed.length, 1);
+  assert.deepEqual(requests.map(r => r.content[0]), ['A', 'B']);
+  assert.equal((await send()).failed.length, 0);
+  assert.deepEqual(requests.map(r => r.content[0]), ['A', 'B', 'B', 'C']);
+  assert.equal(requests[1].requestId, requests[2].requestId);
+  assert.equal(archived.join(''), text);
+});
+
+test('429 backs off across chats and retries with the original UUID', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const client = new FioraClient({ url: 'https://chat.example.test', apiKey: 'test' });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, opts) => {
+    requests.push(JSON.parse(opts.body));
+    return requests.length === 1 ? Response.json({ error: 'rate' }, { status: 429, headers: { 'Retry-After': '2' } })
+      : Response.json({ id: String(requests.length) });
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const first = client.sendRaw(groupId, 'text');
+  await flush();
+  const second = client.sendRaw(peerId, '/ImageMessage/1.png', 'image');
+  await flush();
+  t.mock.timers.tick(1999);
+  await flush();
+  assert.equal(requests.length, 1);
+  t.mock.timers.tick(1);
+  await Promise.all([first, second]);
+  const texts = requests.filter(r => r.type === 'text');
+  assert.equal(texts.length, 2);
+  assert.equal(texts[0].requestId, texts[1].requestId);
+});
+
+test('one Fiora account shares a rolling thirty-send limit between all conversations', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const client = new FioraClient({ url: 'https://chat.example.test', apiKey: 'test' });
+  let total = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ id: String(++total) }));
+  for (let i = 0; i < 30; i++) await client.sendRaw(groupId, String(i));
+  const next = client.sendRaw(peerId, 'last');
+  t.mock.timers.tick(59999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(total, 30);
+  t.mock.timers.tick(1);
+  await next;
+  assert.equal(total, 31);
+});

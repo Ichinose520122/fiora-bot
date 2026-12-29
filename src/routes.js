@@ -63,9 +63,14 @@ export function createRoutes(deps) {
    * 必须和 orchestrator 用同一份输入，否则会出现
    * "设置页说可用、运行时空工具列表"的口径分裂。
    */
+  const platformContext = () => ({
+    platform: onebot?.platform || 'onebot', platformCapabilities: onebot?.capabilities,
+    selfNickname: onebot?.selfNickname, allowPrivate: onebot?.allowPrivate, allowProfile: onebot?.allowProfile
+  });
   const skillRuntimeContext = () => {
     const cfg = getConfig();
     return {
+      ...platformContext(),
       skills: skillManager,
       toolsCfg: cfg.tools || {},
       // 与 orchestrator 同款判定：vision 开关开着，且当前模型没有被
@@ -75,6 +80,7 @@ export function createRoutes(deps) {
         && modelImageVerdict(cfg.api?.provider, cfg.api?.model) !== 'no-vision',
       searchEnabled: cfg.webSearch?.enabled !== false,
       runtimeContext: {
+        ...platformContext(),
         model: cfg.api?.model || '',
         provider: cfg.api?.provider || '',
         source: 'api'
@@ -698,17 +704,17 @@ export function createRoutes(deps) {
           visionEnabled: effective.api?.vision !== false
             && modelImageVerdict(effective.api?.provider, effective.api?.model) !== 'no-vision',
           searchEnabled: effective.webSearch?.enabled !== false,
-          runtimeContext: { model: effective.api?.model || '', provider: effective.api?.provider || '', source: 'api' }
+          runtimeContext: { ...platformContext(), model: effective.api?.model || '', provider: effective.api?.provider || '', source: 'api' }
         };
         const { buildSystemPrompt } = await import('./prompt.js');
         const { buildToolDefs } = await import('./tools.js');
         const { getToolAvailability } = await import('./tool-registry.js');
         // 可用工具清单与 orchestrator 同一口径（tools.js 的 def → OpenAI 函数名）
-        const tools = buildToolDefs(onebot.platform)
+        const tools = buildToolDefs(onebot.platform, onebot.capabilities)
           .filter((d) => getToolAvailability(d.id, skillContext).enabled)
           .map((d) => ({ id: d.id, name: d.name, description: d.description, category: d.category }));
         return json(res, 200, {
-          systemPrompt: buildSystemPrompt({ skillContext }),
+          systemPrompt: buildSystemPrompt({ skillContext: { ...skillContext.runtimeContext, toolIds: tools.map(t => t.id) } }),
           tools
         });
       }
@@ -1033,8 +1039,8 @@ export function createRoutes(deps) {
     {
       method: 'GET', pattern: '/api/tools',
       handler: async ({ res, json }) => {
-        const { listTools } = await import('./tool-registry.js');
-        const tools = listTools().map((t) => ({
+        const { buildToolDefs } = await import('./tools.js');
+        const tools = buildToolDefs(onebot.platform, onebot.capabilities).map((t) => ({
           id: t.id, name: t.name, description: t.description, category: t.category,
           icon: t.icon, defaultEnabled: t.defaultEnabled, requiresVision: t.requiresVision, requiresSearch: t.requiresSearch,
           // 来源标记：属于哪个 Skill（内置工具为 null）—— UI 据此打「skill」标识，
